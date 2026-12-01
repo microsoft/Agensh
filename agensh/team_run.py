@@ -318,9 +318,10 @@ class TeamRun:
                     time.sleep(1)
             log(f'acquired make-up lock (pid {os.getpid()})')
             if os.environ.get('AGENSH_STAGGERED_BRINGUP', '1') == '1':
-                code, text = output(['make', '-s', 'compose-services', f'PROFILE={self.profile}'], cwd=ROOT)
-                infra = [s for s in text.split() if not re.fullmatch(r'(agent|mini-router)-worker[0-9]+', s)]
-                if code != 0 or not infra:
+                services = subprocess.run(['make', '-s', 'compose-services', f'PROFILE={self.profile}'],
+                                          cwd=ROOT, stdout=subprocess.PIPE, text=True)
+                infra = [s for s in services.stdout.split() if not re.fullmatch(r'(agent|mini-router)-worker[0-9]+', s)]
+                if services.returncode != 0 or not infra:
                     raise Fatal(f'could not enumerate infra services for {self.profile}')
                 self.clear_stale_containers()
                 log(f'bringing up INFRA only ({len(infra)} services); agents start on the stagger')

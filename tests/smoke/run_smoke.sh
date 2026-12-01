@@ -22,6 +22,9 @@ IMAGE_ORG=agensh-smoke
 PI_VERSION=1.4.0
 OUT="$ROOT/out/smoke"
 DOCKER=(sudo -n docker)
+TOKEN_CHECK_S=10
+DRIVER_STOP_S="${SMOKE_DRIVER_STOP_S:-180}"
+DRIVER_PID=
 case "$PACK" in
     programbench)
         TASK=jgm__pandoc.5caad90
@@ -54,31 +57,75 @@ die() { log "FAIL: $*"; exit 1; }
 profile_value() { awk -F= -v k="$1" '$1==k {print substr($0, length(k) + 2); exit}' "$ENV_FILE"; }
 
 [[ "$WORKERS" =~ ^[1-9][0-9]*$ ]] || die "SMOKE_WORKERS must be a positive integer"
+[[ "$DRIVER_STOP_S" =~ ^[0-9]+$ ]] || die "SMOKE_DRIVER_STOP_S must be a nonnegative integer"
 sudo -n true 2>/dev/null || die "passwordless sudo is required"
+
+stop_driver() {
+    local pid="$DRIVER_PID" child owned=0 deadline=$((SECONDS + DRIVER_STOP_S))
+    [ -n "$pid" ] || return 0
+    if kill -0 "$pid" 2>/dev/null; then
+        # Only a still-running job registered by this shell may be signalled.
+        for child in $(jobs -pr); do
+            [ "$child" != "$pid" ] || owned=1
+        done
+        [ "$owned" = 1 ] || { log "cannot confirm ownership of driver $pid"; return 1; }
+        log "stopping smoke driver $pid"
+        kill -TERM "$pid" 2>/dev/null || {
+            ! kill -0 "$pid" 2>/dev/null || return 1
+        }
+        while kill -0 "$pid" 2>/dev/null; do
+            [ "$SECONDS" -lt "$deadline" ] || { log "driver $pid did not stop in ${DRIVER_STOP_S}s"; return 1; }
+            sleep 1
+        done
+    fi
+    wait "$pid" 2>/dev/null || true
+    DRIVER_PID=
+}
+
+cleanup() {
+    local rc="$1"
+    trap - EXIT
+    if ! stop_driver; then
+        log "driver termination unconfirmed; keeping all run state and outputs"
+        [ "$rc" != 0 ] || rc=1
+        exit "$rc"
+    fi
+    if [ "$rc" != 0 ] && ! (preserve_failure); then
+        log "artifact capture failed; keeping run state"
+        exit "$rc"
+    fi
+    if [ "$KEEP" != 1 ]; then
+        if ! (remove_profile); then
+            log "profile cleanup failed; see retained state"
+            [ "$rc" != 0 ] || rc=1
+        fi
+    fi
+    exit "$rc"
+}
 
 remove_profile() {
     # Only this smoke profile's containers, data and outputs are removed. Containers
     # left by an earlier run would restart with the daemon, so remove them by label too.
     local stale
-    stale="$("${DOCKER[@]}" ps -aq --filter "label=com.docker.compose.project=omcgitea-$PROFILE")"
-    [ -z "$stale" ] || "${DOCKER[@]}" rm -f $stale >/dev/null
+    stale="$("${DOCKER[@]}" ps -aq --filter "label=com.docker.compose.project=omcgitea-$PROFILE")" || return
+    [ -z "$stale" ] || "${DOCKER[@]}" rm -f $stale >/dev/null || return
     if [ -f "$ENV_FILE" ]; then
         make -s clean PROFILE="$PROFILE" >/dev/null 2>&1 || true
         local data
-        data="$(profile_value DATA_ROOT)/$PROFILE"
+        data="$(profile_value DATA_ROOT)/$PROFILE" || return
         # make clean stops before deleting data when Compose cannot render; say so.
-        [ ! -e "$data" ] || die "make clean left $data behind"
+        [ ! -e "$data" ] || { log "make clean left $data behind"; return 1; }
     fi
     sudo -n rm -rf "$OUT/run" "$OUT/project" "$OUT/upstream.git"
 }
 
 preserve_failure() {
     # Keep runner outputs (export and service logs) for diagnosis before cleanup.
-    sudo -n rm -rf "$OUT/last-failure"
+    sudo -n rm -rf "$OUT/last-failure" || return
     if [ -d "$OUT/run" ]; then
-        sudo -n cp -a "$OUT/run" "$OUT/last-failure"
-        sudo -n rm -f "$OUT/last-failure/$TASK/bin/executable"
-        sudo -n chown -R "$(id -u):$(id -g)" "$OUT/last-failure"
+        sudo -n cp -a "$OUT/run" "$OUT/last-failure" || return
+        sudo -n rm -f "$OUT/last-failure/$TASK/bin/executable" || return
+        sudo -n chown -R "$(id -u):$(id -g)" "$OUT/last-failure" || return
         log "runner outputs kept in $OUT/last-failure"
     fi
 }
@@ -92,9 +139,19 @@ sessions() {
 project_command() {
     # Background callers use `exec`, so $! is the driver itself and SIGTERM reaches it.
     ${PROJECT_EXEC:-} env OUT_DIR="$OUT/run" RUN_ID=smoke COMPOSE_EXTRA_FILES="$OUT/compose_stub.yml" AGENSH_WAKE_STAGGER_S=5 \
-        AGENSH_BRINGUP_SETTLE_S=5 AGENSH_PAUSE_GRACE_S=10 AGENSH_TOKEN_CHECK_S=10 AGENSH_ISSUE_CHECK_S=10 \
+        AGENSH_BRINGUP_SETTLE_S=5 AGENSH_PAUSE_GRACE_S=10 AGENSH_TOKEN_CHECK_S="$TOKEN_CHECK_S" AGENSH_ISSUE_CHECK_S=10 \
         DOCKER="sudo -n docker" \
         python3 -m agensh.project "$@" "$PROJECT_FILE"
+}
+
+wait_for_budget_warning() {
+    local runner="$1" deadline=$((SECONDS + 2 * TOKEN_CHECK_S + 5))
+    while :; do
+        kill -0 "$runner" 2>/dev/null || die "runner exited before the token budget warning; see $OUT/run.log"
+        grep -q 'token budget at 9[0-9]%' "$OUT/run.log" && return 0
+        [ "$SECONDS" -lt "$deadline" ] || die "timed out waiting for token budget warning above 90% in $OUT/run.log"
+        sleep 1
+    done
 }
 
 check_lifecycle() {
@@ -102,13 +159,13 @@ check_lifecycle() {
     # resume message; the resumed segment then finalizes and delivers.
     local runner="$1" before after resumed rc=0 state
     # The budget is calibrated for the default two workers.
-    [ "$WORKERS" != 2 ] || grep -q 'token budget at 9[0-9]%' "$OUT/run.log" \
-        || die "no token budget warning above 90% in $OUT/run.log"
+    [ "$WORKERS" != 2 ] || wait_for_budget_warning "$runner"
     before="$(sessions)"
     [ -n "$before" ] || die "no stored ACP sessions before the pause"
     log "pausing the team"
     project_command pause >/dev/null || die "pause request failed"
     wait "$runner" || rc=$?
+    DRIVER_PID=
     [ "$rc" = 0 ] || die "the paused runner exited $rc; see $OUT/run.log"
     state="$(project_command status | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
     [ "$state" = paused ] || die "run state is $state after the pause"
@@ -120,6 +177,7 @@ check_lifecycle() {
     : > "$OUT/resume.log"
     (HOURS="$(python3 -c 'print(3 / 60)')" PROJECT_EXEC=exec project_command resume >> "$OUT/resume.log" 2>&1) &
     resumed=$!
+    DRIVER_PID=$resumed
     for _ in $(seq 1 60); do
         grep -q 'wake complete' "$OUT/resume.log" && break
         kill -0 "$resumed" 2>/dev/null || die "resume exited early; see $OUT/resume.log"
@@ -134,6 +192,7 @@ check_lifecycle() {
     [ "$after" != "$before" ] && [ "$(echo "$after" | wc -l)" = "$WORKERS" ] || die "workers did not start fresh sessions"
     log "resumed: every worker has a fresh session"
     wait "$resumed" || rc=$?
+    DRIVER_PID=
     [ "$rc" = 0 ] || die "the resumed runner exited $rc; see $OUT/resume.log"
     state="$(project_command status | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
     [ "$state" = finalized ] || die "run state is $state after the resumed segment"
@@ -648,7 +707,7 @@ main() {
     [ "$PACK" = software-project ] && make_upstream
     build_images
     write_profile
-    trap 'rc=$?; [ "$rc" = 0 ] || preserve_failure; [ "$KEEP" = 1 ] || remove_profile; exit $rc' EXIT
+    trap 'cleanup "$?"' EXIT
 
     local hours
     hours="$(python3 -c "print($MINUTES / 60)")"
@@ -662,6 +721,7 @@ main() {
         (HOURS="$hours" PROJECT_EXEC=exec project_command run > "$OUT/run.log" 2>&1) &
     fi
     local runner=$!
+    DRIVER_PID=$runner
 
     local deadline=$((SECONDS + MINUTES * 60)) done_count=0
     while [ "$SECONDS" -lt "$deadline" ] && kill -0 "$runner" 2>/dev/null; do
@@ -682,12 +742,14 @@ main() {
         log "interrupting the runner (SIGTERM) to exercise its teardown"
         kill -TERM "$runner"
         wait "$runner" || rc=$?
+        DRIVER_PID=
         [ "$rc" != 0 ] || die "interrupted runner exited 0; expected a failure status"
         grep -q 'teardown (rc=' "$OUT/run.log" || die "runner did not run its teardown; see $OUT/run.log"
         log "runner exited $rc after teardown"
     else
         log "waiting for the runner to finish its budget, export and shutdown"
         wait "$runner" || rc=$?
+        DRIVER_PID=
         [ "$rc" = 0 ] || die "runner exited $rc; see $OUT/run.log"
     fi
     check_outputs
