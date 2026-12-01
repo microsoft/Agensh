@@ -23,6 +23,7 @@ PI_VERSION=1.4.0
 OUT="$ROOT/out/smoke"
 DOCKER=(sudo -n docker)
 TOKEN_CHECK_S=10
+TOKEN_QUERY_S=10
 DRIVER_STOP_S="${SMOKE_DRIVER_STOP_S:-180}"
 DRIVER_PID=
 case "$PACK" in
@@ -139,13 +140,16 @@ sessions() {
 project_command() {
     # Background callers use `exec`, so $! is the driver itself and SIGTERM reaches it.
     ${PROJECT_EXEC:-} env OUT_DIR="$OUT/run" RUN_ID=smoke COMPOSE_EXTRA_FILES="$OUT/compose_stub.yml" AGENSH_WAKE_STAGGER_S=5 \
-        AGENSH_BRINGUP_SETTLE_S=5 AGENSH_PAUSE_GRACE_S=10 AGENSH_TOKEN_CHECK_S="$TOKEN_CHECK_S" AGENSH_ISSUE_CHECK_S=10 \
+        AGENSH_BRINGUP_SETTLE_S=5 AGENSH_PAUSE_GRACE_S=10 AGENSH_TOKEN_CHECK_S="$TOKEN_CHECK_S" \
+        AGENSH_TOKEN_QUERY_S="$TOKEN_QUERY_S" AGENSH_ISSUE_CHECK_S=10 \
         DOCKER="sudo -n docker" \
         python3 -m agensh.project "$@" "$PROJECT_FILE"
 }
 
 wait_for_budget_warning() {
-    local runner="$1" deadline=$((SECONDS + 2 * TOKEN_CHECK_S + 5))
+    # Two complete samples, including one timed-out read; grace covers bounded
+    # query termination (at most 1s each), logging and the assertion's polling tick.
+    local runner="$1" deadline=$((SECONDS + 2 * (TOKEN_CHECK_S + TOKEN_QUERY_S) + 5))
     while :; do
         kill -0 "$runner" 2>/dev/null || die "runner exited before the token budget warning; see $OUT/run.log"
         grep -q 'token budget at 9[0-9]%' "$OUT/run.log" && return 0

@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 
 from agensh import backlog, quality, schedule
+from agensh.token_usage import query_team_tokens
 from agensh.pack import PackError, load_pack
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -958,17 +959,7 @@ sys.exit(json.load(urllib.request.urlopen(request, timeout=15)).get('status') !=
                     log(f'WARN: ignoring control request {request!r}')
 
     def team_tokens(self):
-        proxy = next((n for n in self.docker_ps(f'name=omcgitea-{self.profile}-egress-proxy', fmt='{{.Names}}')
-                      if n), '')
-        if not proxy:
-            return None
-        code, text = output([*DOCKER, 'exec', proxy, 'python3', '-c',
-                             'import sys, urllib.request; sys.stdout.write(urllib.request.urlopen('
-                             '"http://127.0.0.1:4180/usage", timeout=10).read().decode())'])
-        if code != 0:
-            return None
-        agents = json.loads(text).get('agents', {})
-        return sum(a.get('input_tokens', 0) + a.get('output_tokens', 0) for a in agents.values())
+        return query_team_tokens(DOCKER, self.profile, timeout=env_int('AGENSH_TOKEN_QUERY_S', 10))
 
     def token_watch(self, limit):
         # Warn at 90% of the budget; at 100% the proxy refuses requests and the run stops.

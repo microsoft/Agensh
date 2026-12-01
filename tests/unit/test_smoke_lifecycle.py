@@ -38,7 +38,7 @@ class SmokeLifecycleTest(unittest.TestCase):
     def warning_check(self, script):
         check = function('check_lifecycle').split('    before="$(sessions)"', 1)[0] + '}\n'
         return self.shell(
-            'OUT="$PWD"; WORKERS=2; TOKEN_CHECK_S=1\n: > run.log\n'
+            'OUT="$PWD"; WORKERS=2; TOKEN_CHECK_S=1; TOKEN_QUERY_S=1\n: > run.log\n'
             + function('log') + function('die')
             + function('wait_for_budget_warning', required=False) + check + script)
 
@@ -75,6 +75,56 @@ check_lifecycle "$runner"
         result = self.warning_check('WORKERS=1\ncheck_lifecycle 0\n')
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_warning_after_a_timed_out_sample_and_slow_next_sample_is_accepted(self):
+        result = self.warning_check('''
+TOKEN_CHECK_S=10; TOKEN_QUERY_S=10
+sleep 20 & runner=$!
+trap 'kill "$runner" 2>/dev/null || true; wait "$runner" 2>/dev/null || true' EXIT
+# Model: wait 10, time out after 10, wait 10, then spend 10 on the next sample.
+sleep() {
+    SECONDS=$((SECONDS + 1))
+    if [ "$SECONDS" -ge 40 ]; then echo 'token budget at 91%: 750 of 820' > run.log; fi
+}
+check_lifecycle "$runner"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_project_command_passes_the_query_budget_used_by_the_assertion(self):
+        result = self.shell('''
+OUT="$PWD"; PROJECT_FILE=fixture; TOKEN_CHECK_S=10; TOKEN_QUERY_S=10
+env() { printf '%s\\0' "$@"; }
+''' + function('project_command') + 'project_command run\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('AGENSH_TOKEN_QUERY_S=10', result.stdout.split('\0'))
+
+    def isolated_environment(self, setting):
+        lines = (ROOT / 'tests/smoke/run_isolated.sh').read_text().splitlines()
+        start = lines.index('env_args=()')
+        end = next(index for index in range(start, len(lines))
+                   if lines[index].startswith('done < <(env | grep -E '))
+        script = ('unset SMOKE_DRIVER_STOP_S\n'
+                  'export SMOKE_MINUTES=1 SMOKE_ARBITRARY=not-forwarded\n'
+                  + setting + '\n' + '\n'.join(lines[start:end + 1])
+                  + '\nprintf "%s\\0" "${env_args[@]}"\n')
+        result = self.shell(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fields = result.stdout.rstrip('\0').split('\0')
+        return dict(field.split('=', 1) for field in fields[1::2])
+
+    def test_isolated_wrapper_forwards_only_the_named_shutdown_override(self):
+        forwarded = self.isolated_environment('export SMOKE_DRIVER_STOP_S=600')
+        self.assertEqual(forwarded['SMOKE_DRIVER_STOP_S'], '600')
+        self.assertEqual(forwarded['SMOKE_MINUTES'], '1')
+        self.assertNotIn('SMOKE_ARBITRARY', forwarded)
+
+    def test_isolated_wrapper_preserves_the_unset_shutdown_default(self):
+        forwarded = self.isolated_environment('')
+        self.assertNotIn('SMOKE_DRIVER_STOP_S', forwarded)
+        assignment = next(line for line in SOURCE.splitlines() if line.startswith('DRIVER_STOP_S='))
+        result = self.shell('unset SMOKE_DRIVER_STOP_S\n' + assignment + '\nprintf "%s" "$DRIVER_STOP_S"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '180')
+
     def failure_case(self, mode, refuses_term=False):
         helpers = ''.join(function(name, required=False) for name in
                           ('log', 'die', 'stop_driver', 'cleanup', 'wait_for_budget_warning'))
@@ -92,7 +142,7 @@ check_lifecycle "$runner"
         script = r'''
 OUT="$PWD/out"; ROOT="$PWD"; PACK=software-project; KEEP=0; WORKERS=2; PROFILE=repro
 MINUTES=1; INTERRUPT=0; DRIVER_PID=; DRIVER_STOP_S=0
-TOKEN_CHECK_S=1
+TOKEN_CHECK_S=1; TOKEN_QUERY_S=1
 mkdir -p "$OUT"
 MODE=__MODE__
 REFUSES_TERM=__REFUSES__
