@@ -1,7 +1,7 @@
 /** Durable completion evidence between the ACP turn result and MySQL acknowledgement. */
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 function eventIds(ids: number[]): number[] {
   if (!ids.length || ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
@@ -11,7 +11,28 @@ function eventIds(ids: number[]): number[] {
 }
 
 export class DeliveryReceipts {
-  constructor(private readonly directory: string) {}
+  constructor(private readonly directory: string) {
+    this.directory = resolve(directory);
+  }
+
+  private async syncDirectory(path: string): Promise<void> {
+    const directory = await open(path, "r");
+    try { await directory.sync(); } finally { await directory.close(); }
+  }
+
+  private async provisionDirectory(): Promise<void> {
+    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    if (process.platform === "win32") return;
+    // Existence can come from an unsealed concurrent creator or a failed prior
+    // call. Seal the visible namespace on every use, not only when mkdir creates.
+    let path = this.directory;
+    while (true) {
+      await this.syncDirectory(path);
+      const parent = dirname(path);
+      if (parent === path) return;
+      path = parent;
+    }
+  }
 
   private path(batchId: string): string {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(batchId)) {
@@ -24,7 +45,7 @@ export class DeliveryReceipts {
     const path = this.path(batchId);
     const record = { version: 1, batchId, ids: eventIds(ids), completedAt };
     if (!Number.isFinite(completedAt) || completedAt < 0) throw new Error("invalid completion timestamp");
-    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    await this.provisionDirectory();
     const temporary = path + "." + randomUUID() + ".tmp";
     try {
       const file = await open(temporary, "wx", 0o600);
@@ -37,8 +58,7 @@ export class DeliveryReceipts {
       await rename(temporary, path);
       // Windows cannot fsync directory handles; production Linux seals the entry.
       if (process.platform !== "win32") {
-        const directory = await open(this.directory, "r");
-        try { await directory.sync(); } finally { await directory.close(); }
+        await this.syncDirectory(this.directory);
       }
     } catch (error) {
       await unlink(temporary).catch(() => undefined);

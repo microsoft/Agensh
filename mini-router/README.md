@@ -75,6 +75,17 @@ reports a completed turn, the router atomically stores a completion receipt unde
 The receipt contains only its batch ID, exact event-row IDs and completion time.
 The router acknowledges MySQL afterward and removes the receipt once that succeeds.
 
+On POSIX, each record first seals the receipt directory and its visible ancestor
+chain through the filesystem namespace root, even if those directories already
+exist. This covers concurrent creators, repeated calls and retries after a failed
+provisioning attempt without relying on an in-memory "already durable" cache.
+The receipt file is then synced and renamed, and its containing directory synced
+again before success. Provisioning errors propagate before a receipt is written;
+a final post-rename sync error may leave readable evidence but does not report a
+durable success. Windows retains file syncing only, without directory-durability
+guarantees. This assumes a stable path during a write and does not validate the
+host's backing-volume provisioning or physical crash/power-loss behavior.
+
 On startup, a valid matching receipt lets the router acknowledge a completed batch
 without prompting it again. Without matching evidence, the router cannot know
 whether a turn or its tools executed. Such rows remain durable as `failed`, with
