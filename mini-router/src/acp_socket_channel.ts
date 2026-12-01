@@ -13,9 +13,9 @@ export interface ACPSocketChannelOptions {
   socketPath: string;
   cwd: string;
   sessionStore: {
-    get(): Promise<string | null>;
-    /** Compare-and-set against the ID returned by get; false means another setup won. */
-    set(sessionId: string, previousId: string | null): Promise<boolean | void>;
+    get(): Promise<SessionSnapshot>;
+    /** Compare-and-set against the snapshot returned by get; false means another setup won. */
+    set(sessionId: string, previous: SessionSnapshot): Promise<boolean | void>;
   };
   stuckMs?: number;
   /** Complete dial/initialize/session/store deadline; ACP_INIT_TIMEOUT_MS by default. */
@@ -23,6 +23,11 @@ export interface ACPSocketChannelOptions {
   signal?: AbortSignal;
   reconnectBackoffMs?: readonly number[];
   onLog?: (level: "info" | "warn" | "error", msg: string, err?: unknown) => void;
+}
+
+export interface SessionSnapshot {
+  sessionId: string | null;
+  updatedAt: string | null;
 }
 
 export class ACPSocketChannel {
@@ -319,8 +324,9 @@ export class ACPSocketChannel {
       signal.throwIfAborted();
       this.log("info", `connectOnce: initialize OK, opening session`);
 
-      const restoreId = await this.opts.sessionStore.get();
+      const restore = await this.opts.sessionStore.get();
       signal.throwIfAborted();
+      const restoreId = restore.sessionId;
       // A missing or unloadable native session starts fresh and replaces the ID.
       let sessionId: string | null = null;
       if (restoreId) {
@@ -346,10 +352,13 @@ export class ACPSocketChannel {
         const newId = ns.sessionId;
         if (!newId) throw new Error("acp newSession returned no sessionId");
         sessionId = newId;
-        const stored = await this.opts.sessionStore.set(newId, restoreId);
-        signal.throwIfAborted();
-        if (stored === false) throw new Error("ACP session changed during setup; reconnect to the stored session");
       }
+      if (!sessionId) throw new Error("acp setup produced no sessionId");
+      // Fences stale delayed writes from timed-out setups, including successful
+      // restore-only setups that keep the same session ID.
+      const stored = await this.opts.sessionStore.set(sessionId, restore);
+      signal.throwIfAborted();
+      if (stored === false) throw new Error("ACP session changed during setup; reconnect to the stored session");
       const finalId = sessionId!;
       this.sessionId = finalId;
       this.log("info", `connected, sessionId=${finalId.slice(0, 8)}`);

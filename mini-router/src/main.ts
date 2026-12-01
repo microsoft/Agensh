@@ -113,9 +113,9 @@ async function main(): Promise<void> {
     cwd: "/work",
     onLog: (lvl, msg, err) => log(`acp.${lvl}`, msg, err),
     sessionStore: {
-      get: () => store.getKv(env.agent, `acp_session_id:${env.agentKind}`),
-      set: (sessionId, previousId) => store.setSessionId(
-        env.agent, `acp_session_id:${env.agentKind}`, sessionId, previousId),
+      get: () => store.getSessionSnapshot(env.agent, `acp_session_id:${env.agentKind}`),
+      set: (sessionId, previous) => store.setSessionId(
+        env.agent, `acp_session_id:${env.agentKind}`, sessionId, previous),
     },
     stuckMs,
     signal: ctrl.signal,

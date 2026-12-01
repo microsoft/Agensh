@@ -21,9 +21,13 @@ async function resultWithin(promise, milliseconds) {
   } finally { clearTimeout(timer); }
 }
 
-async function fixture(t, { phase, saved = null, storeGet, storeSet, signal, reconnectBackoffMs } = {}) {
+async function fixture(
+  t,
+  { phase, saved = null, storeGet, storeSet, signal, reconnectBackoffMs, onLoadSession } = {},
+) {
   const methods = [];
   let sessionCount = 0;
+  let loadCount = 0;
   const sockets = new Set();
   const never = () => new Promise(() => {});
   const socketPath = process.platform === "win32"
@@ -42,8 +46,9 @@ async function fixture(t, { phase, saved = null, storeGet, storeSet, signal, rec
         sessionCount += 1;
         return phase === "new" ? never() : { sessionId: `new-session-${sessionCount}` };
       },
-      async loadSession() {
+      async loadSession(params) {
         methods.push("session/load");
+        if (onLoadSession) return onLoadSession(params, ++loadCount);
         if (phase === "load") return never();
         return {};
       },
@@ -55,8 +60,16 @@ async function fixture(t, { phase, saved = null, storeGet, storeSet, signal, rec
   const channel = new ACPSocketChannel({
     socketPath, cwd: "/test", stuckMs: 100, setupTimeoutMs: 100, signal, reconnectBackoffMs,
     sessionStore: {
-      get: storeGet ?? (async () => { methods.push("store/get"); return phase === "get" ? never() : saved; }),
-      set: storeSet ?? (async () => { methods.push("store/set"); if (phase === "set") return never(); }),
+      get: async () => {
+        methods.push("store/get");
+        if (storeGet) return storeGet();
+        return phase === "get" ? never() : { sessionId: saved, updatedAt: saved === null ? null : "1" };
+      },
+      set: async (id, previous) => {
+        methods.push("store/set");
+        if (storeSet) return storeSet(id, previous);
+        if (phase === "set") return never();
+      },
     },
     onLog() {},
   });
@@ -90,7 +103,7 @@ test("#31 late session-store completion cannot resurrect a timed-out connection"
   const blocked = new Promise((resolve) => { release = resolve; });
   const { channel, methods } = await fixture(t, { storeGet: () => blocked });
   const result = await resultWithin(channel.connectOnce(), 350);
-  release(null);
+  release({ sessionId: null, updatedAt: null });
   await delay(30);
   assert.equal(result.kind, "rejected");
   assert.equal(channel.sessionId, null);
@@ -103,14 +116,14 @@ test("#31 an old store read cannot overwrite a subsequent healthy connection", a
   let reads = 0;
   const blocked = new Promise((resolve) => { release = resolve; });
   const { channel, methods } = await fixture(t, {
-    storeGet: async () => ++reads === 1 ? blocked : null,
+    storeGet: async () => ++reads === 1 ? blocked : { sessionId: null, updatedAt: null },
   });
-  t.after(() => release(null));
+  t.after(() => release({ sessionId: null, updatedAt: null }));
   assert.equal((await resultWithin(channel.connectOnce(), 350)).kind, "rejected");
   await channel.connectOnce();
   const connection = channel.connection;
   const socket = channel.socket;
-  release("obsolete-session");
+  release({ sessionId: "obsolete-session", updatedAt: "1" });
   await delay(30);
   assert.equal(channel.connection, connection);
   assert.equal(channel.socket, socket);
@@ -121,14 +134,15 @@ test("#31 an old store read cannot overwrite a subsequent healthy connection", a
 
 test("#31 a late store write cannot replace a newer persisted session", async (t) => {
   let release;
-  let stored = null;
+  let stored = { sessionId: null, updatedAt: null };
   let writes = 0;
   const { channel } = await fixture(t, {
     storeGet: async () => stored,
-    storeSet: async (id, previousId) => {
+    storeSet: async (id, previous) => {
       if (++writes === 1) await new Promise((resolve) => { release = resolve; });
-      if (stored !== previousId) return false;
-      stored = id;
+      if (stored.sessionId !== previous.sessionId || stored.updatedAt !== previous.updatedAt) return false;
+      const currentVersion = BigInt(stored.updatedAt ?? "0");
+      stored = { sessionId: id, updatedAt: String(currentVersion + 1n) };
       return true;
     },
   });
@@ -139,43 +153,171 @@ test("#31 a late store write cannot replace a newer persisted session", async (t
   const current = channel.sessionId;
   release();
   await delay(30);
-  assert.equal(stored, current);
+  assert.equal(stored.sessionId, current);
   assert.equal(channel.sessionId, current);
   assert.equal(channel.connection, connection);
   assert.deepEqual(await channel.promptText("fixture-only"), { stopReason: "end_turn" });
 });
 
-test("#31 session persistence SQL conditionally publishes against the prior ID", async () => {
+test("#34 a successful restore fences a delayed stale store write", async (t) => {
+  let release;
+  let writes = 0;
+  let stored = { sessionId: "saved-session", updatedAt: "1" };
+  const { channel } = await fixture(t, {
+    saved: "saved-session",
+    onLoadSession: async (_params, count) => {
+      if (count === 1) throw new Error("fixture transient restore failure");
+      return {};
+    },
+    storeGet: async () => stored,
+    storeSet: async (id, previous) => {
+      if (++writes === 1) await new Promise((resolve) => { release = resolve; });
+      if (stored.sessionId !== previous.sessionId || stored.updatedAt !== previous.updatedAt) return false;
+      stored = { sessionId: id, updatedAt: String(BigInt(stored.updatedAt ?? "0") + 1n) };
+      return true;
+    },
+  });
+  t.after(() => release?.());
+  assert.equal((await resultWithin(channel.connectOnce(), 350)).kind, "rejected");
+  await channel.connectOnce();
+  assert.equal(channel.sessionId, "saved-session");
+  release();
+  await delay(30);
+  assert.equal(stored.sessionId, "saved-session");
+  await channel.close();
+  await channel.connectOnce();
+  assert.equal(channel.sessionId, "saved-session");
+});
+
+test("#31 session persistence SQL conditionally publishes against the prior snapshot", async () => {
   const store = Object.create(EventStore.prototype);
-  let stored = null;
+  let stored = { sessionId: null, updatedAt: null };
   store.pool = { async query(sql, params) {
     if (sql.startsWith("INSERT IGNORE")) {
       assert.deepEqual(params.slice(0, 3), ["worker", "session", params[2]]);
-      if (stored !== null) return [{ affectedRows: 0 }];
-      stored = params[2];
+      if (stored.sessionId !== null) return [{ affectedRows: 0 }];
+      stored = { sessionId: params[2], updatedAt: String(params[3]) };
       return [{ affectedRows: 1 }];
     }
-    assert.match(sql, /WHERE agent = \? AND k = \? AND CAST\(v AS BINARY\) = CAST\(\? AS BINARY\)/);
+    assert.match(sql, /updated_at = GREATEST\(updated_at \+ 1, \?\)/);
+    assert.match(sql, /WHERE agent = \? AND k = \? AND CAST\(v AS BINARY\) = CAST\(\? AS BINARY\) AND updated_at = CAST\(\? AS SIGNED\)/);
     assert.deepEqual(params.slice(2, 4), ["worker", "session"]);
-    if (stored !== params[4]) return [{ affectedRows: 0 }];
-    stored = params[0];
+    if (stored.sessionId !== params[4] || stored.updatedAt !== String(params[5])) return [{ affectedRows: 0 }];
+    const nextVersion = BigInt(stored.updatedAt ?? "0") + 1n;
+    const proposed = BigInt(params[1]);
+    stored = { sessionId: params[0], updatedAt: String(nextVersion > proposed ? nextVersion : proposed) };
     return [{ affectedRows: 1 }];
   } };
-  assert.equal(await store.setSessionId("worker", "session", "new", null), true);
-  assert.equal(await store.setSessionId("worker", "session", "obsolete", null), false);
-  assert.equal(await store.setSessionId("worker", "session", "newer", "new"), true);
-  assert.equal(await store.setSessionId("worker", "session", "obsolete", "new"), false);
-  assert.equal(await store.setSessionId("worker", "session", "obsolete", "NEWER"), false);
-  assert.equal(stored, "newer");
+  assert.equal(await store.setSessionId("worker", "session", "new", { sessionId: null, updatedAt: null }), true);
+  assert.equal(await store.setSessionId("worker", "session", "obsolete", { sessionId: null, updatedAt: null }), false);
+  const firstVersion = stored.updatedAt;
+  assert.equal(await store.setSessionId("worker", "session", "newer", { sessionId: "new", updatedAt: firstVersion }), true);
+  assert.equal(await store.setSessionId("worker", "session", "obsolete", { sessionId: "new", updatedAt: firstVersion }), false);
+  assert.equal(await store.setSessionId("worker", "session", "obsolete", { sessionId: "NEWER", updatedAt: stored.updatedAt }), false);
+  assert.equal(stored.sessionId, "newer");
 });
 
-test("#31 a healthy restored session does not create or overwrite a session", async (t) => {
+test("#34 getSessionSnapshot returns nulls for missing rows", async () => {
+  const store = Object.create(EventStore.prototype);
+  store.pool = { async query() { return [[]]; } };
+  assert.deepEqual(await store.getSessionSnapshot("worker", "session"), { sessionId: null, updatedAt: null });
+});
+
+test("#34 getSessionSnapshot preserves exact token strings above JS safe integer range", async () => {
+  const store = Object.create(EventStore.prototype);
+  const large = "9007199254740993";
+  store.pool = { async query() { return [[{ v: "saved-session", updated_at: large }]]; } };
+  assert.deepEqual(
+    await store.getSessionSnapshot("worker", "session"),
+    { sessionId: "saved-session", updatedAt: large },
+  );
+});
+
+test("#34 getSessionSnapshot rejects invalid or unsafe tokens", async () => {
+  const store = Object.create(EventStore.prototype);
+  store.pool = { async query() { return [[{ v: "saved-session", updated_at: "invalid-token" }]]; } };
+  await assert.rejects(() => store.getSessionSnapshot("worker", "session"), /not an integer/i);
+  store.pool = { async query() { return [[{ v: "saved-session", updated_at: Number.MAX_SAFE_INTEGER + 2 }]]; } };
+  await assert.rejects(() => store.getSessionSnapshot("worker", "session"), /not a safe integer/i);
+  store.pool = { async query() { return [[{ v: "saved-session", updated_at: null }]]; } };
+  await assert.rejects(() => store.getSessionSnapshot("worker", "session"), /invalid type/i);
+});
+
+test("#34 session snapshot updates stay monotonic under a frozen wall clock", async () => {
+  const store = Object.create(EventStore.prototype);
+  let stored = { sessionId: "saved-session", updatedAt: "42" };
+  store.pool = { async query(sql, params) {
+    assert.match(sql, /updated_at = GREATEST\(updated_at \+ 1, \?\)/);
+    assert.match(sql, /updated_at = CAST\(\? AS SIGNED\)/);
+    if (stored.sessionId !== params[4] || stored.updatedAt !== String(params[5])) return [{ affectedRows: 0 }];
+    const nextVersion = BigInt(stored.updatedAt) + 1n;
+    const proposed = BigInt(params[1]);
+    stored = { sessionId: params[0], updatedAt: String(nextVersion > proposed ? nextVersion : proposed) };
+    return [{ affectedRows: 1 }];
+  } };
+  const originalNow = Date.now;
+  Date.now = () => 42;
+  try {
+    assert.equal(await store.setSessionId(
+      "worker",
+      "session",
+      "saved-session",
+      { sessionId: "saved-session", updatedAt: "42" },
+    ), true);
+    assert.equal(stored.updatedAt, "43");
+    assert.equal(await store.setSessionId(
+      "worker",
+      "session",
+      "saved-session",
+      { sessionId: "saved-session", updatedAt: "43" },
+    ), true);
+    assert.equal(stored.updatedAt, "44");
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test("#34 session snapshot comparisons preserve exact BIGINT tokens", async () => {
+  const store = Object.create(EventStore.prototype);
+  const initialToken = "9007199254740993";
+  const advancedToken = "9007199254740994";
+  let stored = { sessionId: "saved-session", updatedAt: initialToken };
+  store.pool = { async query(sql, params) {
+    assert.match(sql, /updated_at = CAST\(\? AS SIGNED\)/);
+    if (stored.sessionId !== params[4] || stored.updatedAt !== String(params[5])) return [{ affectedRows: 0 }];
+    stored = { sessionId: params[0], updatedAt: advancedToken };
+    return [{ affectedRows: 1 }];
+  } };
+  assert.equal(await store.setSessionId(
+    "worker",
+    "session",
+    "saved-session",
+    { sessionId: "saved-session", updatedAt: initialToken },
+  ), true);
+  assert.equal(await store.setSessionId(
+    "worker",
+    "session",
+    "saved-session",
+    { sessionId: "saved-session", updatedAt: initialToken },
+  ), false);
+});
+
+test("#34 session persistence requires a snapshot token when a prior session exists", async () => {
+  const store = Object.create(EventStore.prototype);
+  store.pool = { async query() { throw new Error("should not execute SQL without a snapshot token"); } };
+  await assert.rejects(
+    () => store.setSessionId("worker", "session", "next", { sessionId: "saved-session", updatedAt: null }),
+    /snapshot token is required/i,
+  );
+});
+
+test("#31 a healthy restored session re-publishes a fenced session snapshot", async (t) => {
   const { channel, methods } = await fixture(t, { saved: "saved-session" });
   await channel.connectOnce();
   assert.equal(channel.sessionId, "saved-session");
   assert.equal(methods.includes("session/load"), true);
   assert.equal(methods.includes("session/new"), false);
-  assert.equal(methods.includes("store/set"), false);
+  assert.equal(methods.includes("store/set"), true);
 });
 
 test("#31 exhausted reconnect attempts do not sleep after the last failure", async (t) => {
