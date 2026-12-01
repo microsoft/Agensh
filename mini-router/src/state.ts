@@ -4,6 +4,8 @@
  */
 import { createPool, type Pool, type RowDataPacket, type ResultSetHeader } from "mysql2/promise";
 import { GROUP_CHAT_SQL } from "./group_messages.ts";
+import type { DeliveryReceipts } from "./delivery_receipts.ts";
+import { errorMessage } from "./runtime.ts";
 
 export interface UEMLike {
   event_id: string;
@@ -268,15 +270,48 @@ export class EventStore {
     }
   }
 
-  async recoverSendingToPending(agent: string): Promise<number> {
-    const [r] = await this.pool.query<ResultSetHeader>(
-      `UPDATE events
-         SET state='pending',
-             last_error = COALESCE(last_error, 'recovered from sending on boot')
-       WHERE agent = ? AND state = 'sending'`,
-      [agent],
+  async recoverSending(agent: string, receipts: DeliveryReceipts): Promise<{
+    completed: number; uncertain: number; cleanupFailed: number;
+  }> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      "SELECT id, batch_id FROM events WHERE agent = ? AND state = 'sending' ORDER BY id", [agent],
     );
-    return r.affectedRows;
+    const groups = new Map<string | null, number[]>();
+    for (const row of rows) {
+      const batch = typeof row.batch_id === "string" ? row.batch_id : null;
+      const ids = groups.get(batch) ?? [];
+      ids.push(Number(row.id));
+      groups.set(batch, ids);
+    }
+    const result = { completed: 0, uncertain: 0, cleanupFailed: 0 };
+    for (const [batch, ids] of groups) {
+      let completedAt: number | null = null;
+      let reason = "no completion receipt";
+      if (batch) {
+        try { completedAt = await receipts.read(batch, ids); }
+        catch (error) { reason = `completion receipt unreadable: ${errorMessage(error)}`; }
+      }
+      if (completedAt !== null && batch) {
+        const [updated] = await this.pool.query<ResultSetHeader>(
+          `UPDATE events FORCE INDEX (ix_batch_state) SET state='sent', sent_at = ?
+           WHERE agent = ? AND batch_id = ? AND state = 'sending'`,
+          [completedAt, agent, batch],
+        );
+        result.completed += updated.affectedRows;
+        try { await receipts.forget(batch); } catch { result.cleanupFailed += 1; }
+      } else {
+        // A crash cannot tell us whether the external turn executed. Keep the
+        // durable rows visible for reconciliation instead of replaying side effects.
+        const placeholders = ids.map(() => "?").join(",");
+        const [updated] = await this.pool.query<ResultSetHeader>(
+          `UPDATE events SET state='failed', next_retry_at = NULL, last_error = ?
+           WHERE agent = ? AND id IN (${placeholders}) AND state = 'sending'`,
+          [`delivery outcome uncertain after restart; manual reconciliation required (${reason})`, agent, ...ids],
+        );
+        result.uncertain += updated.affectedRows;
+      }
+    }
+    return result;
   }
 
   async getCursor(agent: string, source: string): Promise<string | null> {
@@ -303,6 +338,21 @@ export class EventStore {
     );
     if (rows.length === 0) return null;
     return String(rows[0]!.v);
+  }
+
+  async setSessionId(agent: string, key: string, sessionId: string, previousId: string | null): Promise<boolean> {
+    // A timed-out setup may finish its DB operation late. Conditional publication
+    // prevents that older operation from replacing a newer connection's session.
+    const [result] = previousId === null
+      ? await this.pool.query<ResultSetHeader>(
+          "INSERT IGNORE INTO agent_kv (agent, k, v, updated_at) VALUES (?, ?, ?, ?)",
+          [agent, key, sessionId, Date.now()],
+        )
+      : await this.pool.query<ResultSetHeader>(
+          "UPDATE agent_kv SET v = ?, updated_at = ? WHERE agent = ? AND k = ? AND CAST(v AS BINARY) = CAST(? AS BINARY)",
+          [sessionId, Date.now(), agent, key, previousId],
+        );
+    return result.affectedRows > 0;
   }
 
   async setKv(agent: string, key: string, value: string, now: number = Date.now()): Promise<void> {

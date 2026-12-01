@@ -25,6 +25,7 @@ import urllib.request
 
 from agensh import backlog, quality, schedule
 from agensh.pack import PackError, load_pack
+from agensh.run_state import RunStateError, read_run_state, write_run_state
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKER = ['sudo', 'docker']
@@ -925,7 +926,10 @@ sys.exit(json.load(urllib.request.urlopen(request, timeout=15)).get('status') !=
     # Run state and stop conditions (docs/task_pack_design.md, run lifecycle).
     def read_state(self):
         path = self.task_out / 'run_state.json'
-        return json.loads(path.read_text()) if path.is_file() else {}
+        try:
+            return read_run_state(path)
+        except RunStateError as error:
+            raise Fatal(str(error)) from error
 
     def write_state(self, state, **details):
         record = self.read_state()
@@ -936,7 +940,10 @@ sys.exit(json.load(urllib.request.urlopen(request, timeout=15)).get('status') !=
         elif segments:
             segments[-1].update(ended=now, **details)
         record.update(state=state, pid=os.getpid() if state == 'running' else None)
-        (self.task_out / 'run_state.json').write_text(json.dumps(record, indent=2) + '\n')
+        try:
+            write_run_state(self.task_out / 'run_state.json', record, on_warning=log)
+        except RunStateError as error:
+            raise Fatal(str(error)) from error
 
     def request_stop(self, reason):
         if self.stop_reason is None:

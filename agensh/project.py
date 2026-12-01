@@ -17,6 +17,7 @@ import tomllib
 
 from agensh import allocate
 from agensh.pack import PackError, load_pack, parse_duration, protected_path_list
+from agensh.run_state import RunStateError, read_run_state
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'agent'))
@@ -402,7 +403,10 @@ def out_dir():
 
 def run_state(project):
     path = out_dir() / project.name / 'run_state.json'
-    return json.loads(path.read_text()) if path.is_file() else {}
+    try:
+        return read_run_state(path)
+    except RunStateError as error:
+        raise ProjectError(str(error)) from error
 
 
 def driver_alive(state):

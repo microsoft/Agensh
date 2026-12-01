@@ -107,6 +107,13 @@ the stored session, as the router always did. `run_state.json` records each
 segment and the state (`running`, `paused`, `finalized` or `failed`);
 `service-logs-<n>` keeps each later segment's logs.
 
+Checkpoint updates stage a unique same-directory file, flush/fsync and close it,
+then atomically replace `run_state.json`. A failure before replacement leaves the
+previous checkpoint intact. Once replacement succeeds, the new state is published;
+a subsequent directory-fsync failure is reported as a durability warning rather
+than a failed state update. Malformed existing checkpoints produce a path-specific
+error and are preserved for diagnosis.
+
 ## Product owner, digest and planning
 
 A pack with `[human] product_owner = true` lets a project name a person
