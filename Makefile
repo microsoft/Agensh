@@ -21,7 +21,7 @@ ifneq (1,$(words $(DATA_DIR)))
 $(error DATA_DIR "$(DATA_DIR)" must be a single path; check DATA_ROOT in $(ENV_FILE))
 endif
 
-SUDO ?= sudo -E
+SUDO ?= sudo
 
 COMPOSE_BASE := docker/_gen_prod.$(PROFILE).yml
 # The profile names its task pack (default programbench); the pack's network mode
@@ -36,11 +36,9 @@ NETWORK_OVERLAY := $(if $(filter open,$(NETWORK_MODE)),-f docker/network_open.ym
 # such as the smoke test's stub harness mounts.
 COMPOSE_OVERLAY := -f docker/docker_compose.team.yml $(NETWORK_OVERLAY) $(foreach f,$(COMPOSE_EXTRA_FILES),-f $(f))
 
-# Unset these legacy model/identity keys; the launcher scrubs other profile conflicts.
-COMPOSE ?= env -u ANTHROPIC_BASE_URL -u ANTHROPIC_MODEL -u ANTHROPIC_API_KEY \
-            -u AGENT_HARNESS -u COPILOT_PROVIDER_TYPE \
-            -u GITEA_HOST -u GITEA_TOKEN \
-            $(SUDO) docker compose -f $(COMPOSE_BASE) $(COMPOSE_OVERLAY) \
+# Forward only run-scoped overrides explicitly; sudo need not preserve the environment.
+COMPOSE ?= python3 scripts/compose.py --sudo "$(SUDO)" -- \
+            docker compose -f $(COMPOSE_BASE) $(COMPOSE_OVERLAY) \
             --project-name $(PROJECT) --env-file $(ENV_FILE) \
             --profile $(PROFILE)
 
@@ -90,6 +88,8 @@ down logs ps pull compose-services clean wipe bootstrap-rerun: export AGENSH_TAS
 
 UP_FLAGS ?=
 
+# Config parsing does not contact the daemon or need privilege.
+compose-services: override SUDO =
 compose-services: render-base
 	@$(COMPOSE) config --services
 

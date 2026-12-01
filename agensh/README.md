@@ -95,6 +95,16 @@ written to `$AGENSH_TASK_OUT/control` by `python3 -m agensh.project pause` or
 | pause | a pause request or the token budget | Tells workers to push and record their work (`AGENSH_PAUSE_GRACE_S`, default 120; none when tokens are spent), seals archives, stops the containers and keeps all data |
 | finalize | the wall clock, issue #1 closed, or a finalize request | Tells workers to wrap up `finalize_notice` before a timed end (or for the grace period otherwise), syncs upstream, exports, stops and evaluates |
 
+Usage sampling has a shared `AGENSH_TOKEN_QUERY_S` execution deadline (default
+10 seconds) across Docker service discovery and the usage request. A failed or
+timed-out sample is retried at the normal `AGENSH_TOKEN_CHECK_S` interval (default
+30 seconds; smoke uses 10). Query cleanup waits at most one additional second;
+on POSIX it signals only the new query process group. This bounds the caller's
+command waits, not the Docker daemon or remotely executed process itself. Usage
+output uses file-backed capture (capped at 16 MiB), so a descendant retaining
+standard output cannot hold a Windows pipe-reader lock during cleanup. Windows
+terminates the query leader only; the full host driver remains POSIX-only.
+
 At 90% of the token budget every worker gets
 [`prompts/lifecycle/budget_warning.txt`](../prompts/lifecycle/budget_warning.txt);
 at 100% the egress proxy refuses model requests with HTTP 429 and the driver
