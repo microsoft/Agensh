@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { createServer as createTCPServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
-import { MattermostListener } from "../dist/listeners/mattermost/listener.js";
+import { CATCHUP_OVERLAP_MS, MattermostListener } from "../dist/listeners/mattermost/listener.js";
 import { MattermostWS } from "../dist/listeners/mattermost/ws.js";
 
 async function listen(t, server) {
@@ -34,12 +34,16 @@ async function resultWithin(promise, milliseconds) {
   }
 }
 
-async function catchupFixture(t, posts, failAt) {
+// options.cursors: durable cursor map shared across listeners (a restart);
+// options.serverNow: the server clock reported in the HTTP Date header.
+async function catchupFixture(t, posts, failAt, options = {}) {
   const requests = [];
-  const stored = new Set();
+  const stored = options.stored ?? new Set();
+  const cursors = options.cursors ?? new Map();
   const errors = [];
   let ingests = 0;
   const baseUrl = await listen(t, createServer((request, response) => {
+    if (options.serverNow) response.setHeader("Date", new Date(options.serverNow()).toUTCString());
     const url = new URL(request.url, "http://fixture");
     let result;
     if (url.pathname === "/api/v4/users/me") result = { id: "self" };
@@ -48,7 +52,9 @@ async function catchupFixture(t, posts, failAt) {
     else if (url.pathname === "/api/v4/channels/c1/posts") {
       const since = Number(url.searchParams.get("since"));
       requests.push(since);
-      result = { posts: Object.fromEntries(posts.filter((post) => post.create_at > since).map((post) => [post.id, post])) };
+      // Like Mattermost, `since` is exclusive and matches the latest change.
+      result = { posts: Object.fromEntries(posts.filter((post) => (post.update_at ?? post.create_at) > since)
+        .map((post) => [post.id, post])) };
     } else { response.writeHead(404).end(); return; }
     response.setHeader("Content-Type", "application/json");
     response.end(JSON.stringify(result));
@@ -61,10 +67,12 @@ async function catchupFixture(t, posts, failAt) {
       if (stored.has(event.event_id)) return null;
       stored.add(event.event_id);
       return stored.size;
-    } },
+    },
+    async getCursor(agent, source) { return cursors.get(`${agent}/${source}`) ?? null; },
+    async setCursor(agent, source, cursor) { cursors.set(`${agent}/${source}`, cursor); } },
     onError: (error) => errors.push(error),
   });
-  return { listener, requests, stored, errors };
+  return { listener, requests, stored, errors, cursors };
 }
 
 function post(id, time) {
@@ -92,7 +100,7 @@ test("#29 a later failure does not commit an earlier high timestamp", async (t) 
   assert.ok(requests[1] < timestamp);
   await listener.pollOnce();
   assert.equal(stored.size, 2, "durable deduplication must absorb the repeated page");
-  assert.equal(requests[2], timestamp + 100);
+  assert.equal(requests[2], timestamp + 100 - CATCHUP_OVERLAP_MS);
 });
 
 test("#29 a failed first poll pins its initial lookback boundary", async (t) => {
@@ -117,7 +125,86 @@ test("#29 intentionally ignored self-posts still permit catch-up progress", asyn
   await listener.pollOnce();
   assert.equal(stored.size, 0);
   assert.equal(errors.length, 0);
-  assert.equal(requests[1], timestamp);
+  assert.equal(requests[1], timestamp - CATCHUP_OVERLAP_MS);
+});
+
+const MINUTE = 60_000;
+const durable = (cursors) => Number(cursors.get("worker/mattermost"));
+
+test("#35 a restarted router resumes from the durable cursor", async (t) => {
+  const timestamp = Date.now() - 5 * MINUTE;
+  const posts = [post("before", timestamp)];
+  const cursors = new Map();
+  const stored = new Set();
+  const first = await catchupFixture(t, posts, 0, { cursors, stored });
+  await first.listener.pollOnce();
+  assert.equal(durable(cursors), timestamp);
+  posts.push(post("during-restart", timestamp + MINUTE));
+  const second = await catchupFixture(t, posts, 0, { cursors, stored });
+  await second.listener.pollOnce();
+  assert.equal(second.requests[0], timestamp - CATCHUP_OVERLAP_MS, "a fresh process reloads the cursor");
+  assert.deepEqual([...stored].length, 2);
+  assert.equal(durable(cursors), timestamp + MINUTE);
+});
+
+test("#35 an outage longer than ten minutes recovers every post after the cursor", async (t) => {
+  const now = Date.now();
+  const cursors = new Map([["worker/mattermost", String(now - 30 * MINUTE)]]);
+  const { listener, stored } = await catchupFixture(t,
+    [post("old", now - 25 * MINUTE), post("eleven", now - 11 * MINUTE), post("recent", now - MINUTE)], 0, { cursors });
+  await listener.pollOnce();
+  assert.equal(stored.size, 3, "posts older than the fixed lookback were dropped");
+});
+
+test("#35 a router clock ahead of the server does not hide recent posts", async (t) => {
+  const realNow = Date.now;
+  const serverTime = realNow();
+  Date.now = () => serverTime + 60 * MINUTE;
+  t.after(() => { Date.now = realNow; });
+  const { listener, stored, cursors } = await catchupFixture(t, [post("recent", serverTime - MINUTE)], 0,
+    { serverNow: () => serverTime });
+  await listener.pollOnce();
+  assert.equal(stored.size, 1, "the first window followed the router's skewed clock");
+  assert.ok(durable(cursors) <= serverTime, "the durable cursor must come from server time");
+});
+
+test("#35 re-reading the overlap creates no duplicate durable events", async (t) => {
+  const timestamp = Date.now() - MINUTE;
+  const { listener, requests, stored } = await catchupFixture(t,
+    [post("a", timestamp - 1000), post("b", timestamp)], 0);
+  await listener.pollOnce();
+  await listener.pollOnce();
+  assert.ok(requests[1] < timestamp, "the second poll re-reads the overlap");
+  assert.equal(stored.size, 2);
+});
+
+test("#35 posts sharing the cursor's millisecond are all ingested", async (t) => {
+  const timestamp = Date.now() - MINUTE;
+  const posts = [post("first", timestamp)];
+  const { listener, stored, cursors } = await catchupFixture(t, posts, 0);
+  await listener.pollOnce();
+  assert.equal(durable(cursors), timestamp);
+  posts.push(post("same-millisecond", timestamp)); // committed after the first read
+  await listener.pollOnce();
+  assert.equal(stored.size, 2, "an exclusive since at the cursor skipped a peer post");
+});
+
+test("#35 a failed ingest does not publish the new durable cursor", async (t) => {
+  const timestamp = Date.now() - MINUTE;
+  const cursors = new Map([["worker/mattermost", String(timestamp - 5 * MINUTE)]]);
+  const { listener, errors } = await catchupFixture(t,
+    [post("ok", timestamp - 1000), post("fails", timestamp)], 2, { cursors });
+  await listener.pollOnce();
+  assert.equal(errors.length, 1);
+  assert.equal(durable(cursors), timestamp - 5 * MINUTE);
+});
+
+test("#35 edits advance the cursor by their update time", async (t) => {
+  const timestamp = Date.now() - 5 * MINUTE;
+  const { listener, cursors } = await catchupFixture(t,
+    [{ ...post("edited", timestamp), edit_at: timestamp + MINUTE, update_at: timestamp + MINUTE }], 0);
+  await listener.pollOnce();
+  assert.equal(durable(cursors), timestamp + MINUTE);
 });
 
 test("#30 a peer that never upgrades the WebSocket hits a handshake deadline", async (t) => {

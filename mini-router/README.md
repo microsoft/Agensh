@@ -187,9 +187,15 @@ events with staggered REST catch-up. New DM summaries preserve their complete
 bodies on one line. Channel/group summaries cap the body at 200 characters,
 while raw events retain full text. Edits, deletions and reactions wait for a
 queued turn. Self-authored and system posts are filtered when identity is known.
-The process-local catch-up cursor initially looks back ten minutes and stays pinned
-across a failed first poll. It advances only after eligible posts across the whole
-catch-up operation are durably ingested (or intentionally filtered). Cached channels
+The catch-up cursor is a Mattermost server timestamp. It is persisted in `cursors`
+(source `mattermost`), so restarts and outages of any length resume from it. Each
+catch-up re-reads one minute before the cursor, and event-ID deduplication absorbs
+the repeats. This keeps posts that share the cursor's millisecond or commit late. On
+a first start with no stored cursor, catch-up looks back `MATTERMOST_CATCHUP_LOOKBACK_MS`
+(default ten minutes) from the server's HTTP `Date`, not the router's clock. The
+lower bound stays pinned across a failed poll. The cursor advances, in memory and then
+durably, only after eligible posts across the whole catch-up operation are durably
+ingested (or intentionally filtered). Cached channels
 are reused, and REST catch-up does not replay reaction/deletion events.
 Both listeners reconnect with backoff and use stable event IDs for deduplication.
 
