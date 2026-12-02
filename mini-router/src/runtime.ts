@@ -12,6 +12,7 @@ export function errorMessage(error: unknown): string {
 
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (!signal) return delay(ms);
+  if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
     const onAbort = () => {
       clearTimeout(timer);

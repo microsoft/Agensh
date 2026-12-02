@@ -4,6 +4,8 @@
  */
 import { EventStore } from "./state.ts";
 import { Dispatcher } from "./dispatcher.ts";
+import { DeliveryReceipts } from "./delivery_receipts.ts";
+import { join } from "node:path";
 import { ACPSocketChannel } from "./acp_socket_channel.ts";
 import { GiteaListener } from "./listeners/gitea/listener.ts";
 import { GiteaFormAuth } from "./gitea_form_auth.ts";
@@ -96,20 +98,27 @@ async function main(): Promise<void> {
 
   const store = new EventStore(env.mysqlDsn);
   await store.ensureSchema();
-  // A router restart may interrupt a turn before its delivery is acknowledged.
-  const recovered = await store.recoverSendingToPending(env.agent);
-  if (recovered > 0) log("warn", `recovered ${recovered} stuck 'sending' rows → pending`);
+  const groupMessageDirectory = "/opt/data/home/group-messages";
+  const receipts = new DeliveryReceipts(join(groupMessageDirectory, ".delivery-receipts"));
+  const recovered = await store.recoverSending(env.agent, receipts);
+  if (recovered.completed) log("info", `reconciled ${recovered.completed} completed delivery rows without replay`);
+  if (recovered.uncertain) log("error",
+    `retained ${recovered.uncertain} uncertain delivery rows as failed; manual reconciliation required, not replayed`);
+  if (recovered.cleanupFailed) log("warn", `${recovered.cleanupFailed} stale completion receipts could not be removed`);
 
+  const ctrl = new AbortController();
   const stuckMs = Number(process.env.MINI_ROUTER_STUCK_MS ?? "0") || undefined;
   const channel = new ACPSocketChannel({
     socketPath: env.acpSocketPath,
     cwd: "/work",
     onLog: (lvl, msg, err) => log(`acp.${lvl}`, msg, err),
     sessionStore: {
-      get: () => store.getKv(env.agent, `acp_session_id:${env.agentKind}`),
-      set: (sessionId) => store.setKv(env.agent, `acp_session_id:${env.agentKind}`, sessionId),
+      get: () => store.getSessionSnapshot(env.agent, `acp_session_id:${env.agentKind}`),
+      set: (sessionId, previous) => store.setSessionId(
+        env.agent, `acp_session_id:${env.agentKind}`, sessionId, previous),
     },
     stuckMs,
+    signal: ctrl.signal,
   });
 
   const board = new BoardClient({
@@ -127,7 +136,8 @@ async function main(): Promise<void> {
 
   const dispatcher = new Dispatcher({
     agent: env.agent,
-    groupMessageDirectory: "/opt/data/home/group-messages",
+    groupMessageDirectory,
+    receipts,
     state: store,
     channel,
     board,
@@ -141,7 +151,6 @@ async function main(): Promise<void> {
     password,
     ...(env.hostHeader ? { hostHeader: env.hostHeader } : {}),
   });
-  const ctrl = new AbortController();
   const listener = new GiteaListener({
     agent: env.agent,
     state: store,

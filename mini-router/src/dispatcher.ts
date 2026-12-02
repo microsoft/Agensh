@@ -5,11 +5,13 @@
 import type { EventRow, EventStore } from "./state.ts";
 import type { BoardClient } from "./board_client.ts";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { DeliveryReceipts } from "./delivery_receipts.ts";
 import { errorMessage, sleep } from "./runtime.ts";
 import { groupMessagePayloads } from "./group_messages.ts";
 
 export interface ACPChannel {
-  prompt(uem: unknown[]): Promise<{ stopReason: string }>;
+  prompt(uem: unknown[], deliveryId?: string): Promise<{ stopReason: string }>;
   promptText(text: string): Promise<{ stopReason: string }>;
   setPromptPrefix(prefix: string | null): void;
 }
@@ -28,6 +30,7 @@ export interface DispatcherOptions {
   channel: ACPChannel;
   onLog?: (entry: DispatcherLogEntry) => void;
   board: BoardClient;
+  receipts?: DeliveryReceipts;
 }
 
 const DEFAULT_LOG = (entry: DispatcherLogEntry): void => {
@@ -39,9 +42,11 @@ export class Dispatcher {
   private wakers: Array<() => void> = [];
   private readonly log: (entry: DispatcherLogEntry) => void;
   private inFlight: Promise<unknown> = Promise.resolve();
+  private readonly receipts: DeliveryReceipts;
 
   constructor(private opts: DispatcherOptions) {
     this.log = opts.onLog ?? DEFAULT_LOG;
+    this.receipts = opts.receipts ?? new DeliveryReceipts(join(opts.groupMessageDirectory, ".delivery-receipts"));
   }
 
   tick(): Promise<{ dispatched: number }> {
@@ -144,9 +149,12 @@ export class Dispatcher {
       }
 
       const payloads = await groupMessagePayloads(batch, this.opts.groupMessageDirectory, this.opts.agent);
-      await this.opts.channel.prompt(payloads);
+      await this.opts.channel.prompt(payloads, batchId);
       delivered = true;
-      await this.opts.state.markBatchSent(batchId, Date.now());
+      const completedAt = Date.now();
+      await this.receipts.record(batchId, ids, completedAt);
+      await this.opts.state.markBatchSent(batchId, completedAt);
+      await this.forgetReceipt(batchId);
 
       if (boardOn && gistsBefore !== null) {
         // Encourage useful publication without inventing a board entry for the agent.
@@ -171,6 +179,7 @@ export class Dispatcher {
         // A bookkeeping failure after success must not put the turn back in retry.
         try {
           await this.opts.state.markBatchSent(batchId, Date.now());
+          await this.forgetReceipt(batchId);
         } catch (e2) {
           this.log({ level: "error", msg: `markBatchSent failed after delivery`, batch: batchId, err: e2 });
         }
@@ -199,6 +208,14 @@ export class Dispatcher {
         batch: batchId,
         err,
       });
+    }
+  }
+
+  private async forgetReceipt(batchId: string): Promise<void> {
+    try {
+      await this.receipts.forget(batchId);
+    } catch (err) {
+      this.log({ level: "warn", msg: "acknowledged turn retained a stale completion receipt", batch: batchId, err });
     }
   }
 }

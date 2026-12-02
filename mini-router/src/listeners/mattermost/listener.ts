@@ -29,7 +29,7 @@ export interface MattermostListenerOptions {
 
 export class MattermostListener {
   ws: MattermostWS;
-  private cursor = 0;
+  private cursor = Date.now() - 10 * 60_000;
   private selfId: string | null | undefined = undefined;
   private channelCache: { id: string; name: string; display_name: string; type: string }[] | null = null;
   private polling = false;
@@ -79,9 +79,9 @@ export class MattermostListener {
       }
     };
 
-    const since = this.cursor > 0
-      ? this.cursor
-      : Date.now() - 10 * 60_000;
+    // Pin the initial lookback too: retrying a failed first page must not move it.
+    const since = this.cursor;
+    let nextCursor = since;
 
     // REST posts expose user IDs, so resolve our own ID before filtering echoes.
     if (this.selfId === undefined) {
@@ -117,10 +117,11 @@ export class MattermostListener {
         const posts = (page as { posts?: Record<string, unknown> } | null)?.posts ?? {};
         for (const post of Object.values(posts)) {
           const p = post as Record<string, unknown>;
-          if (this.selfId && p.user_id === this.selfId) continue;
           const createAt = Number(p.create_at ?? 0);
-          // This catch-up cursor is process-local; a fresh router looks back 10 min.
-          if (createAt > this.cursor) this.cursor = createAt;
+          if (this.selfId && p.user_id === this.selfId) {
+            if (createAt > nextCursor) nextCursor = createAt;
+            continue;
+          }
           const ev: MattermostWsEvent = {
             event: "posted",
             data: {
@@ -133,10 +134,13 @@ export class MattermostListener {
             broadcast: { channel_id: chId },
             seq: 0,
           } as MattermostWsEvent;
-          await this.ingestEvent(ev);
+          if (!await this.ingestEvent(ev)) return;
+          if (createAt > nextCursor) nextCursor = createAt;
         }
       }
     }
+    // Commit only after every channel/page completed durable ingestion.
+    this.cursor = Math.max(this.cursor, nextCursor);
   }
 
   /** The post that started a reply's thread, with its author's username. */
@@ -165,10 +169,10 @@ export class MattermostListener {
     }
   }
 
-  private async ingestEvent(ev: MattermostWsEvent): Promise<void> {
-    if (!isInterestingEvent(ev.event)) return;
-    if (isSelfAuthored(ev, this.opts.agent)) return;
-    if (isSystemPost(ev)) return;
+  private async ingestEvent(ev: MattermostWsEvent): Promise<boolean> {
+    if (!isInterestingEvent(ev.event)) return true;
+    if (isSelfAuthored(ev, this.opts.agent)) return true;
+    if (isSystemPost(ev)) return true;
     const observed = Date.now();
     let uem = markUrgentFromHuman(mattermostEventToUEM(ev, this.opts.agent, observed), ev, this.opts.human);
     if (this.opts.eventContext === "inline") {
@@ -177,8 +181,10 @@ export class MattermostListener {
     try {
       const id = await this.opts.state.ingest(uem, observed);
       if (id !== null) this.opts.onIngest?.(1);
+      return true;
     } catch (e) {
       this.opts.onError?.(e);
+      return false;
     }
   }
 }

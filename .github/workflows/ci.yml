@@ -40,6 +40,26 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+  # Preserve the existing router check name while covering the supported range.
+  router-compat:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ["20.10.0", "lts/*"]
+    defaults:
+      run:
+        working-directory: mini-router
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: mini-router/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+
   scripts:
     runs-on: ubuntu-latest
     steps:

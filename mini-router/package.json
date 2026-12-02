@@ -10,7 +10,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "tsc && node --test 'test/*.test.mjs'"
+    "test": "tsc && node --test"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.20.0",
