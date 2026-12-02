@@ -1,0 +1,151 @@
+// #36: retry eligibility follows real elapsed time, not wall-clock jumps.
+// Runs the real EventStore retry methods against a small SQL stand-in; both clocks are injected.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { EventStore, MAX_ATTEMPTS, RETRY_BACKOFF_MS } from "../dist/state.js";
+
+const T = 1_800_000_000_000; // wall clock
+const M = 50_000; // monotonic clock
+const HOUR = 3_600_000;
+
+function fixture() {
+  const rows = [];
+  const warnings = [];
+  const store = Object.create(EventStore.prototype);
+  Object.defineProperty(store, "onWarn", { value: (msg) => warnings.push(msg) });
+  const byId = (id) => rows.find((row) => row.id === Number(id));
+  const inList = (params) => params.map(Number);
+  async function query(sql, params = []) {
+    const compact = sql.replace(/\s+/g, " ").trim();
+    if (compact === "SELECT attempts FROM events WHERE id = ?") {
+      const row = byId(params[0]);
+      return [row ? [{ attempts: row.attempts }] : [], []];
+    }
+    if (compact.startsWith("UPDATE events SET state='failed', attempts = ?")) {
+      const [attempts, error, next, id] = params;
+      const row = byId(id);
+      if (!row || row.state !== "sending") return [{ affectedRows: 0 }, []];
+      Object.assign(row, { state: "failed", attempts, last_error: error, next_retry_at: next });
+      return [{ affectedRows: 1 }, []];
+    }
+    if (compact.startsWith("SELECT id, attempts, next_retry_at,")) {
+      assert.match(compact, /FOR UPDATE$/);
+      const [agent, max] = params;
+      return [rows.filter((row) => row.agent === agent && ["failed", "retrying"].includes(row.state)
+        && row.attempts < max && row.next_retry_at !== null)
+        .sort((a, b) => a.id - b.id)
+        .map((row) => ({ id: row.id, attempts: row.attempts, next_retry_at: row.next_retry_at,
+          is_group: row.group ? 1 : 0 })), []];
+    }
+    if (compact === "UPDATE events SET next_retry_at = ? WHERE id = ? AND next_retry_at = ?") {
+      const row = byId(params[1]);
+      if (row && row.next_retry_at === params[2]) row.next_retry_at = params[0];
+      return [{ affectedRows: 1 }, []];
+    }
+    if (compact.startsWith("UPDATE events SET state='retrying' WHERE id IN")) {
+      for (const id of inList(params)) byId(id).state = "retrying";
+      return [{ affectedRows: params.length }, []];
+    }
+    if (compact.startsWith("SELECT id, payload FROM events WHERE id IN")) {
+      return [inList(params).sort((a, b) => a - b).map((id) => ({ id, payload: byId(id).payload })), []];
+    }
+    throw new Error(`unexpected fixture SQL: ${compact}`);
+  }
+  store.pool = {
+    query,
+    async getConnection() {
+      return { query, async beginTransaction() {}, async commit() {}, async rollback() {}, release() {} };
+    },
+  };
+  const add = (id, fields = {}) => {
+    const row = { id, agent: "worker", state: "sending", attempts: 1, next_retry_at: null, group: false,
+      payload: { event_id: `gitea:${id}`, source: "gitea", target_agent: "worker" }, ...fields };
+    rows.push(row);
+    return row;
+  };
+  // The dispatcher claims a retried row for sending, which counts the next attempt.
+  const send = (row) => Object.assign(row, { state: "sending", attempts: row.attempts + 1 });
+  // Like the retry sweeper, hand every claimed row straight to the dispatcher.
+  const claim = async (wall, mono, limit) => {
+    const ids = (await store.claimRetryReady("worker", wall, limit, mono)).map((row) => row.id);
+    for (const id of ids) send(rows.find((row) => row.id === id));
+    return ids;
+  };
+  return { store, rows, warnings, add, send, claim };
+}
+
+test("#36 a forward jump followed by correction does not strand a 5s retry", async () => {
+  const f = fixture();
+  const row = f.add(1);
+  await f.store.markFailed(1, "boom", T, M); // first retry after 1s
+  assert.deepEqual(await f.claim(T + HOUR, M + 1_100), [1], "retry while the clock is an hour ahead");
+  await f.store.markFailed(1, "boom", T + HOUR, M + 1_200); // second retry after 5s
+  assert.equal(row.next_retry_at, T + HOUR + 5_000);
+  // Clock corrected: the old code would wait until T + 1h + 5s.
+  assert.deepEqual(await f.claim(T + 2_000, M + 5_000), []);
+  assert.deepEqual(await f.claim(T + 6_300, M + 6_300), [1]);
+  assert.ok(row.next_retry_at <= T + 2_000 + 5_000, "persisted deadline rebased within one backoff");
+  assert.match(f.warnings.join("\n"), /retry clock: 1 persisted retry deadline/);
+});
+
+test("#36 a frozen wall clock does not stop retries after the real backoff", async () => {
+  const f = fixture();
+  f.add(1);
+  await f.store.markFailed(1, "boom", T, M);
+  assert.deepEqual(await f.claim(T, M + 999), []);
+  assert.deepEqual(await f.claim(T, M + 1_250), [1]);
+});
+
+test("#36 wall-clock jumps in either direction neither retry early nor starve", async () => {
+  for (const jump of [HOUR, -HOUR]) {
+    const f = fixture();
+    const row = f.add(1, { attempts: 2 });
+    await f.store.markFailed(1, "boom", T, M); // 5s backoff
+    assert.deepEqual(await f.claim(T + jump, M + 1_000), [], `premature retry after jump ${jump}`);
+    assert.deepEqual(await f.claim(T + jump, M + 4_999), []);
+    assert.deepEqual(await f.claim(T + jump, M + 5_000), [1], `starved after jump ${jump}`);
+    assert.equal(row.state, "sending");
+  }
+});
+
+test("#36 restart rebuilds a remaining delay bounded by the attempt's backoff", async () => {
+  const f = fixture();
+  // Persisted by an earlier process: one deadline skewed an hour ahead, one 2s away.
+  f.add(1, { state: "failed", attempts: 2, next_retry_at: T + HOUR });
+  f.add(2, { state: "failed", attempts: 2, next_retry_at: T + 2_000 });
+  f.add(3, { state: "failed", attempts: 1, next_retry_at: T - 10_000 });
+  assert.deepEqual(await f.claim(T, M), [3], "an overdue row is retried at once");
+  assert.equal(f.rows[0].next_retry_at, T + 5_000, "the skewed deadline is repaired");
+  assert.deepEqual(await f.claim(T, M + 2_000), [2]);
+  assert.deepEqual(await f.claim(T, M + 4_999), []);
+  assert.deepEqual(await f.claim(T, M + 5_000), [1]);
+});
+
+test("#36 claims keep deterministic order, the batch cap and the attempt limit", async () => {
+  const f = fixture();
+  for (const id of [4, 2, 3, 1]) f.add(id, { state: "failed", attempts: 1, next_retry_at: T - 1 });
+  f.add(5, { state: "failed", attempts: MAX_ATTEMPTS, next_retry_at: T - 1 });
+  f.add(6, { state: "failed", attempts: 1, next_retry_at: T - 1, group: true });
+  f.add(7, { state: "failed", attempts: 1, next_retry_at: T - 1, group: true });
+  assert.deepEqual(await f.claim(T, M, 2), [1, 2, 6, 7], "cap applies to non-group rows only");
+  assert.deepEqual(await f.claim(T, M + 1, 2), [3, 4]);
+  assert.equal(f.rows.find((row) => row.id === 5).state, "failed", "exhausted rows never retry");
+});
+
+test("#36 ordinary operation keeps the 1s/5s/30s/120s schedule", async () => {
+  const f = fixture();
+  const row = f.add(1);
+  let mono = M;
+  for (const [index, backoff] of RETRY_BACKOFF_MS.entries()) {
+    await f.store.markFailed(1, "boom", T + mono, mono);
+    assert.equal(row.attempts, index + 1);
+    assert.equal(row.next_retry_at, T + mono + backoff);
+    assert.deepEqual(await f.claim(T + mono + backoff - 1, mono + backoff - 1), []);
+    mono += backoff;
+    assert.deepEqual(await f.claim(T + mono, mono), [1]);
+  }
+  await f.store.markFailed(1, "boom", T + mono, mono);
+  assert.equal(row.attempts, MAX_ATTEMPTS);
+  assert.equal(row.next_retry_at, null);
+  assert.deepEqual(await f.claim(T + mono + HOUR, mono + HOUR), []);
+});

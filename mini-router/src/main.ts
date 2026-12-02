@@ -96,7 +96,7 @@ async function main(): Promise<void> {
   const token = await fetchToken(env.secretServiceUrl, env.agent, env.secretAuth);
   log("info", `token fetched len=${token.length}`);
 
-  const store = new EventStore(env.mysqlDsn);
+  const store = new EventStore(env.mysqlDsn, (msg) => log("warn", msg));
   await store.ensureSchema();
   const groupMessageDirectory = "/opt/data/home/group-messages";
   const receipts = new DeliveryReceipts(join(groupMessageDirectory, ".delivery-receipts"));

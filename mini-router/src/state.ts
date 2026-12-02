@@ -32,15 +32,28 @@ export const RETRY_BACKOFF_MS: readonly number[] = [
 ];
 export const MAX_ATTEMPTS = 5;
 
+/** Backoff after the given attempt; any longer remaining wait is a wall-clock artifact. */
+export function retryBackoffMs(attempts: number): number {
+  const index = Math.min(Math.max(Math.floor(attempts), 1), RETRY_BACKOFF_MS.length) - 1;
+  return RETRY_BACKOFF_MS[index]!;
+}
+
 export const MARK_BATCH_SENT_SQL = `UPDATE events FORCE INDEX (ix_batch_state)
   SET state='sent', sent_at = ?
   WHERE batch_id = ? AND state = 'sending'`;
 
 export class EventStore {
   private pool: Pool;
+  // Retry deadlines on this process's monotonic clock, keyed by event ID. Wall-clock
+  // next_retry_at stays persisted for restarts, but only bounds the rebuilt delay.
+  private retryDeadlines?: Map<number, number>;
 
-  constructor(uri: string) {
+  constructor(uri: string, private readonly onWarn?: (msg: string) => void) {
     this.pool = createPool({ uri, connectionLimit: 4 });
+  }
+
+  private deadlines(): Map<number, number> {
+    return (this.retryDeadlines ??= new Map());
   }
 
   async ensureSchema(): Promise<void> {
@@ -202,6 +215,7 @@ export class EventStore {
     id: number,
     err: string,
     now: number = Date.now(),
+    monotonicNow: number = performance.now(),
   ): Promise<void> {
     const [rows] = await this.pool.query<RowDataPacket[]>(
       `SELECT attempts FROM events WHERE id = ?`,
@@ -213,8 +227,8 @@ export class EventStore {
     const next =
       newAttempts >= MAX_ATTEMPTS
         ? null
-        : now + RETRY_BACKOFF_MS[newAttempts - 1]!;
-    await this.pool.query(
+        : now + retryBackoffMs(newAttempts);
+    const [result] = await this.pool.query<ResultSetHeader>(
       `UPDATE events
          SET state='failed',
              attempts = ?,
@@ -223,38 +237,73 @@ export class EventStore {
        WHERE id = ? AND state = 'sending'`,
       [newAttempts, err, next, id],
     );
+    // Real elapsed time, not the wall clock, decides when this process retries.
+    if (next === null || result.affectedRows !== 1) this.deadlines().delete(id);
+    else this.deadlines().set(id, monotonicNow + retryBackoffMs(newAttempts));
   }
 
   async claimRetryReady(
     agent: string,
     now: number = Date.now(),
     limit: number = 16,
+    monotonicNow: number = performance.now(),
   ): Promise<EventRow[]> {
     const cap = Math.max(1, Math.min(1000, Math.floor(limit)));
     const conn = await this.pool.getConnection();
     try {
-      // Lock the chosen rows until their retry claim and payload read are complete.
+      // Lock every retry candidate until its claim and payload read are complete.
       await conn.beginTransaction();
-      const where = `agent = ? AND state IN ('failed','retrying')
-             AND attempts < ? AND next_retry_at IS NOT NULL AND next_retry_at <= ?`;
-      const params = [agent, MAX_ATTEMPTS, now];
-      const [others] = await conn.query<RowDataPacket[]>(
-        `SELECT id FROM events
-           WHERE ${where} AND NOT ${GROUP_CHAT_SQL}
-           ORDER BY next_retry_at ASC, id ASC
-           LIMIT ${cap}
+      const [candidates] = await conn.query<RowDataPacket[]>(
+        `SELECT id, attempts, next_retry_at, ${GROUP_CHAT_SQL} AS is_group FROM events
+           WHERE agent = ? AND state IN ('failed','retrying')
+             AND attempts < ? AND next_retry_at IS NOT NULL
+           ORDER BY id ASC
            FOR UPDATE`,
-        params,
+        [agent, MAX_ATTEMPTS],
       );
-      const [messages] = await conn.query<RowDataPacket[]>(
-        `SELECT id FROM events WHERE ${where} AND ${GROUP_CHAT_SQL} ORDER BY id ASC FOR UPDATE`, params,
-      );
-      const picks = [...others, ...messages];
+      const deadlines = this.deadlines();
+      const seen = new Set<number>();
+      const due: { id: number; deadline: number; group: boolean }[] = [];
+      let repaired = 0;
+      for (const row of candidates) {
+        const id = Number(row.id);
+        const backoff = retryBackoffMs(Number(row.attempts));
+        const remaining = Number(row.next_retry_at) - now;
+        seen.add(id);
+        let deadline = deadlines.get(id);
+        if (deadline === undefined) {
+          // Unknown to this process (restart, or another router failed it): rebuild a
+          // remaining delay from the persisted deadline, bounded by this attempt's backoff.
+          deadline = monotonicNow + Math.min(Math.max(remaining, 0), backoff);
+          deadlines.set(id, deadline);
+        }
+        if (remaining > backoff) {
+          // Written while the wall clock ran ahead, or read after it moved back.
+          await conn.query(
+            "UPDATE events SET next_retry_at = ? WHERE id = ? AND next_retry_at = ?",
+            [now + backoff, id, row.next_retry_at],
+          );
+          repaired += 1;
+        }
+        if (deadline <= monotonicNow) due.push({ id, deadline, group: Boolean(Number(row.is_group)) });
+      }
+      // Rows that left retry (sent, exhausted or reconciled) no longer need a deadline.
+      for (const id of deadlines.keys()) if (!seen.has(id)) deadlines.delete(id);
+      if (repaired > 0) {
+        this.onWarn?.(`retry clock: ${repaired} persisted retry deadline(s) exceeded their backoff ` +
+          `and were rebased to the current wall clock (agent=${agent})`);
+      }
+      const order = (a: typeof due[number], b: typeof due[number]) => a.deadline - b.deadline || a.id - b.id;
+      const picks = [
+        ...due.filter((d) => !d.group).sort(order).slice(0, cap),
+        ...due.filter((d) => d.group).sort((a, b) => a.id - b.id),
+      ];
       if (picks.length === 0) {
         await conn.commit();
         return [];
       }
-      const ids = picks.map((r) => Number(r.id));
+      const ids = picks.map((r) => r.id);
+      for (const id of ids) deadlines.delete(id);
       const placeholders = ids.map(() => "?").join(",");
       await conn.query(
         `UPDATE events SET state='retrying'
