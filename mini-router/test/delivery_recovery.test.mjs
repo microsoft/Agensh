@@ -92,7 +92,7 @@ async function fixture(t, options) {
   const recover = () => store.recoverSending
     ? store.recoverSending("worker", receipts)
     : store.recoverSendingToPending("worker");
-  return { rows, prompts, logs, receipts, directory, receiptDirectory, makeDispatcher, recoverDatabase, recover };
+  return { store, rows, prompts, logs, receipts, directory, receiptDirectory, makeDispatcher, recoverDatabase, recover };
 }
 
 test("#32 completed turns are not prompted again after two acknowledgement failures and restart", async (t) => {
@@ -251,4 +251,39 @@ test("#32 a receipt for different event IDs is not accepted",
     await f.recover();
     assert.equal(f.rows[0].state, "failed");
     assert.match(f.rows[0].last_error, /does not match/);
+  });
+
+// The pre-receipt router (main before #32) recovered with exactly this statement.
+const LEGACY_RECOVER_SENDING_SQL = `UPDATE events
+         SET state='pending',
+             last_error = COALESCE(last_error, 'recovered from sending on boot')
+       WHERE agent = ? AND state = 'sending'`;
+
+test("#32 rollback after one new recovery pass gives the legacy router nothing to replay",
+  { skip: !receiptModule }, async (t) => {
+    const f = await fixture(t, { failSent: 2 });
+    await f.makeDispatcher().dispatchSpecific(f.rows.map(({ id, payload }) => ({ id, payload })));
+    const uncertain = { ...f.rows[0], id: 2, state: "sending", batch_id: randomUUID() };
+    f.rows.push(uncertain);
+    assert.equal(f.rows[0].state, "sending", "completed turn should still await acknowledgement");
+    f.recoverDatabase();
+    await f.recover(); // The documented drain step, run by the new router before rollback.
+    assert.equal(f.rows.filter((row) => row.state === "sending").length, 0);
+    // Roll back: the legacy router's boot recovery and retry eligibility.
+    await f.store.pool.query(LEGACY_RECOVER_SENDING_SQL, ["worker"]);
+    assert.deepEqual(f.rows.map((row) => row.state), ["sent", "failed"]);
+    const legacyRetryEligible = (row) => ["failed", "retrying"].includes(row.state)
+      && row.next_retry_at !== null && row.next_retry_at !== undefined;
+    assert.equal(f.rows.some(legacyRetryEligible), false);
+    assert.equal(f.prompts.length, 1);
+  });
+
+test("#32 rolling back before the new recovery pass reopens replay (documented hazard)",
+  { skip: !receiptModule }, async (t) => {
+    const f = await fixture(t, { failSent: 2 });
+    await f.makeDispatcher().dispatchSpecific(f.rows.map(({ id, payload }) => ({ id, payload })));
+    assert.equal(f.rows[0].state, "sending");
+    f.recoverDatabase();
+    await f.store.pool.query(LEGACY_RECOVER_SENDING_SQL, ["worker"]);
+    assert.equal(f.rows[0].state, "pending", "legacy recovery ignores the completion receipt");
   });

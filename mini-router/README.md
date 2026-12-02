@@ -144,6 +144,25 @@ Choose one verified outcome, not both. If the result cannot be established, use
 `ROLLBACK` and leave the rows held. Do not reset other workers or automatically
 replay all failed rows. Retrying retains the attempt history.
 
+### Rolling back to a router without receipts
+
+Routers that predate completion receipts reset every `sending` row to `pending` on
+startup. They ignore receipts, so a completed batch whose DB acknowledgement was
+lost would be replayed. Before starting such a version for a worker:
+
+1. Stop the router.
+2. Start the current router once and wait for its startup recovery to finish. This
+   pass turns `sending` rows into `sent` (receipt matched) or held `failed` rows
+   with `next_retry_at = NULL`, which older retry sweeps do not select. Then stop it.
+3. Confirm nothing is left in flight, and roll back only if this returns `0`:
+
+```sql
+SELECT COUNT(*) FROM events WHERE agent = 'example-worker' AND state = 'sending';
+```
+
+If the count is not zero, do not start the older router; repeat step 2 or
+reconcile the rows as described above.
+
 ### Connection deadlines
 
 `ACP_INIT_TIMEOUT_MS` (default 60000) bounds the complete dial, initialize, session
