@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { createServer as createTCPServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
-import { CATCHUP_OVERLAP_MS, MattermostListener } from "../dist/listeners/mattermost/listener.js";
+import { CATCHUP_OVERLAP_MS, MATTERMOST_SINCE_LIMIT, MattermostListener } from "../dist/listeners/mattermost/listener.js";
 import { MattermostWS } from "../dist/listeners/mattermost/ws.js";
 
 async function listen(t, server) {
@@ -38,6 +38,7 @@ async function resultWithin(promise, milliseconds) {
 // options.serverNow: the server clock reported in the HTTP Date header.
 async function catchupFixture(t, posts, failAt, options = {}) {
   const requests = [];
+  const pages = [];
   const stored = options.stored ?? new Set();
   const cursors = options.cursors ?? new Map();
   const errors = [];
@@ -51,12 +52,20 @@ async function catchupFixture(t, posts, failAt, options = {}) {
     else if (url.pathname === "/api/v4/system/ping") result = { status: "OK" };
     else if (url.pathname === "/api/v4/users/me/teams") result = [{ id: "team" }];
     else if (url.pathname.endsWith("/channels")) result = [{ id: "c1", type: "O", name: "test" }];
-    else if (url.pathname === "/api/v4/channels/c1/posts") {
+    else if (url.pathname === "/api/v4/channels/c1/posts" && url.searchParams.has("page")) {
+      const page = Number(url.searchParams.get("page"));
+      const perPage = Number(url.searchParams.get("per_page"));
+      pages.push(page);
+      const newest = [...posts].sort((a, b) => b.create_at - a.create_at).slice(page * perPage, (page + 1) * perPage);
+      result = { order: newest.map((post) => post.id), posts: Object.fromEntries(newest.map((post) => [post.id, post])) };
+    } else if (url.pathname === "/api/v4/channels/c1/posts") {
       const since = Number(url.searchParams.get("since"));
       requests.push(since);
-      // Like Mattermost, `since` is exclusive and matches the latest change.
-      result = { posts: Object.fromEntries(posts.filter((post) => (post.update_at ?? post.create_at) > since)
-        .map((post) => [post.id, post])) };
+      // Like Mattermost, `since` is exclusive, matches the latest change and stops at
+      // 1000 posts in creation order (here the oldest, so the newest go missing).
+      const matched = posts.filter((post) => (post.update_at ?? post.create_at) > since)
+        .sort((a, b) => a.create_at - b.create_at).slice(0, MATTERMOST_SINCE_LIMIT);
+      result = { posts: Object.fromEntries(matched.map((post) => [post.id, post])) };
     } else { response.writeHead(404).end(); return; }
     response.setHeader("Content-Type", "application/json");
     response.end(JSON.stringify(result));
@@ -75,7 +84,7 @@ async function catchupFixture(t, posts, failAt, options = {}) {
     async setCursor(agent, source, cursor) { cursors.set(`${agent}/${source}`, cursor); } },
     onError: (error) => errors.push(error),
   });
-  return { listener, requests, stored, errors, cursors };
+  return { listener, requests, pages, stored, errors, cursors };
 }
 
 function post(id, time) {
@@ -287,4 +296,21 @@ test("#35 a fractional lookback still stores a cursor that resumes after restart
   const second = await catchupFixture(t, [], 0, { cursors });
   await second.listener.pollOnce();
   assert.equal(second.requests[0], Number(saved) - CATCHUP_OVERLAP_MS, "restart did not resume the cursor");
+});
+
+test("#35 a capped since response falls back to paging back through the window", async (t) => {
+  const now = Date.now();
+  const burst = Array.from({ length: 1_500 }, (_, i) => post(`new${i}`, now - 30_000 + i));
+  const old = Array.from({ length: 300 }, (_, i) => post(`old${i}`, now - 20 * 60_000 + i));
+  const { listener, requests, pages, stored, errors, cursors } = await catchupFixture(t, [...old, ...burst], 1_150);
+  await listener.pollOnce();
+  assert.equal(errors.length, 1, "the injected failure stops the paged walk");
+  assert.equal(cursors.size, 0, "an interrupted walk must not commit the cursor");
+  await listener.pollOnce();
+  assert.equal(requests[0], requests[1], "the retried poll keeps its lower bound");
+  const key = (item) => `mattermost:post:${item.id}:0`;
+  assert.deepEqual(burst.filter((item) => !stored.has(key(item))), [], "posts beyond the 1000-post cap were missed");
+  assert.equal(stored.has(key(old[0])), false, "walked past the catch-up window");
+  assert.deepEqual(pages.slice(-8), [0, 1, 2, 3, 4, 5, 6, 7], "stops at the first page older than the window");
+  assert.equal(Number([...cursors.values()][0]), now - 30_000 + 1_499);
 });

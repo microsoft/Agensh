@@ -195,7 +195,10 @@ a first start with no stored cursor, catch-up looks back `MATTERMOST_CATCHUP_LOO
 (default ten minutes) from the server's HTTP `Date`, not the router's clock. The
 lower bound stays pinned across a failed poll. The cursor advances, in memory and then
 durably, only after eligible posts across the whole catch-up operation are durably
-ingested (or intentionally filtered). Cached channels
+ingested (or intentionally filtered). Mattermost answers `since` with at most 1000
+posts and no way to page further, so a capped channel is re-read newest first in
+pages of 200 until a page reaches back past the window. That walk finds new posts by
+creation time; edits to much older posts inside such a burst can be missed. Cached channels
 are reused, and REST catch-up does not replay reaction/deletion events.
 Both listeners reconnect with backoff and use stable event IDs for deduplication.
 

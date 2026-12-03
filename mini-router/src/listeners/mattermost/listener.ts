@@ -37,6 +37,10 @@ export const DEFAULT_INITIAL_LOOKBACK_MS = 10 * 60_000;
  * can share a millisecond or commit late; event-ID deduplication absorbs the repeats.
  */
 export const CATCHUP_OVERLAP_MS = 60_000;
+/** Mattermost returns at most this many posts for `since`, with no way to page further. */
+export const MATTERMOST_SINCE_LIMIT = 1000;
+/** Page size for the newest-first walk that replaces a capped `since` response. */
+export const CATCHUP_PAGE_SIZE = 200;
 
 export class MattermostListener {
   ws: MattermostWS;
@@ -144,20 +148,14 @@ export class MattermostListener {
       }
       this.channelCache = acc;
     }
-    {
-      for (const ch of this.channelCache) {
-        const chId = ch.id;
-        const page = await getJson(`/api/v4/channels/${chId}/posts?since=${Math.floor(since)}`);
-        const posts = (page as { posts?: Record<string, unknown> } | null)?.posts ?? {};
-        for (const post of Object.values(posts)) {
-          const p = post as Record<string, unknown>;
-          // `since` matches edits and deletions too, so advance by the latest change.
-          const changedAt = Math.max(...["create_at", "update_at", "edit_at", "delete_at"]
-            .map((key) => Number(p[key] ?? 0)).filter(Number.isFinite));
-          if (this.selfId && p.user_id === this.selfId) {
-            if (changedAt > nextCursor) nextCursor = changedAt;
-            continue;
-          }
+    for (const ch of this.channelCache) {
+      const chId = ch.id;
+      // Ingest one post and advance the candidate cursor; false stops the poll uncommitted.
+      const handle = async (p: Record<string, unknown>): Promise<boolean> => {
+        // `since` matches edits and deletions too, so advance by the latest change.
+        const changedAt = Math.max(...["create_at", "update_at", "edit_at", "delete_at"]
+          .map((key) => Number(p[key] ?? 0)).filter(Number.isFinite));
+        if (!(this.selfId && p.user_id === this.selfId)) {
           const ev: MattermostWsEvent = {
             event: "posted",
             data: {
@@ -170,9 +168,23 @@ export class MattermostListener {
             broadcast: { channel_id: chId },
             seq: 0,
           } as MattermostWsEvent;
-          if (!await this.ingestEvent(ev)) return;
-          if (changedAt > nextCursor) nextCursor = changedAt;
+          if (!await this.ingestEvent(ev)) return false;
         }
+        if (changedAt > nextCursor) nextCursor = changedAt;
+        return true;
+      };
+      const recent = postsOf(await getJson(`/api/v4/channels/${chId}/posts?since=${Math.floor(since)}`));
+      for (const p of recent) if (!await handle(p)) return;
+      if (recent.length < MATTERMOST_SINCE_LIMIT) continue;
+      // A capped response may omit posts and cannot be paged, so walk the channel
+      // newest first until a page reaches back past the window. This walk sees new
+      // posts by creation time; edits to older posts in the same burst can be missed.
+      for (let pageNo = 0; ; pageNo += 1) {
+        const page = postsOf(await getJson(
+          `/api/v4/channels/${chId}/posts?page=${pageNo}&per_page=${CATCHUP_PAGE_SIZE}`));
+        for (const p of page) if (!await handle(p)) return;
+        const oldest = Math.min(...page.map((p) => Number(p.create_at ?? 0)));
+        if (page.length < CATCHUP_PAGE_SIZE || oldest <= since) break;
       }
     }
     // Commit only after every channel/page completed durable ingestion.
@@ -234,6 +246,14 @@ function parseCursor(value: string | null): number | null {
   if (value === null || !/^\d+$/.test(value)) return null;
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+/** A post list response's posts, newest first when the server sent an `order`. */
+function postsOf(v: unknown): Record<string, unknown>[] {
+  const list = v as { order?: unknown; posts?: Record<string, Record<string, unknown>> } | null;
+  const posts = list?.posts ?? {};
+  if (!Array.isArray(list?.order)) return Object.values(posts);
+  return list.order.map((id) => posts[String(id)]).filter((p): p is Record<string, unknown> => Boolean(p));
 }
 
 function asArray(v: unknown): Record<string, unknown>[] {
