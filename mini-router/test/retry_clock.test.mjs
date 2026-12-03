@@ -15,6 +15,7 @@ function fixture() {
   // hooks.candidates runs while the locking candidate query "waits"; hooks.afterCandidates
   // runs once its result is fixed, as other work in this process would mid-sweep.
   const hooks = {};
+  let repairStatements = 0;
 
   const store = Object.create(EventStore.prototype);
   Object.defineProperty(store, "onWarn", { value: (msg) => warnings.push(msg) });
@@ -51,9 +52,22 @@ function fixture() {
       return [found, []];
     }
     if (compact === "UPDATE events SET next_retry_at = ? WHERE id = ? AND next_retry_at = ?") {
+      // The earlier one-row-per-statement repair, counted the same way.
+      repairStatements += 1;
       const row = byId(params[1]);
       if (row && row.next_retry_at === params[2]) row.next_retry_at = params[0];
       return [{ affectedRows: 1 }, []];
+    }
+    if (compact.startsWith("UPDATE events SET next_retry_at = ? WHERE id IN")) {
+      assert.match(compact, /AND next_retry_at > \?$/);
+      const [next, ...ids] = params.slice(0, -1);
+      repairStatements += 1;
+      let affected = 0;
+      for (const id of inList(ids)) {
+        const row = byId(id);
+        if (row.next_retry_at > params.at(-1)) { row.next_retry_at = next; affected += 1; }
+      }
+      return [{ affectedRows: affected }, []];
     }
     if (compact.startsWith("UPDATE events SET state='retrying' WHERE id IN")) {
       for (const id of inList(params)) byId(id).state = "retrying";
@@ -84,7 +98,7 @@ function fixture() {
     for (const id of ids) send(rows.find((row) => row.id === id));
     return ids;
   };
-  return { store, rows, warnings, faults, hooks, add, send, claim };
+  return { store, rows, warnings, faults, hooks, add, send, claim, repairs: () => repairStatements };
 }
 
 test("#36 a forward jump followed by correction does not strand a 5s retry", async () => {
@@ -247,4 +261,19 @@ test("#36 a failure recorded during a sweep keeps its deadline", async () => {
   assert.deepEqual(await f.claim(T, M), []);
   assert.deepEqual(await f.claim(T, M + 999), []);
   assert.deepEqual(await f.claim(T, M + 1_000), [1], "the sweep pruned the new deadline");
+});
+
+test("#36 a backward clock jump repairs deadlines in one statement per backoff", async () => {
+  const f = fixture();
+  // The wall clock moved back an hour after 50 failures across all four backoff steps.
+  for (let id = 1; id <= 50; id += 1) {
+    f.add(id, { state: "failed", attempts: 1 + (id % 4), next_retry_at: T + HOUR + id });
+  }
+  assert.deepEqual(await f.claim(T, M), []);
+  assert.ok(f.repairs() <= RETRY_BACKOFF_MS.length, `${f.repairs()} repair round trips under the locks`);
+  for (const row of f.rows) assert.equal(row.next_retry_at, T + RETRY_BACKOFF_MS[row.attempts - 1]);
+  assert.match(f.warnings.join(" "), /retry clock: 50 persisted retry deadline/);
+  const before = f.repairs();
+  await f.claim(T, M + 1);
+  assert.equal(f.repairs(), before, "repaired deadlines need no second repair");
 });

@@ -291,7 +291,8 @@ export class EventStore {
       const deadlines = this.deadlines();
       const seen = new Set<number>();
       const due: { id: number; order: number; group: boolean }[] = [];
-      let repaired = 0;
+      // Skewed deadlines grouped by backoff, repaired with one statement per group.
+      const repairs = new Map<number, number[]>();
       for (const row of candidates) {
         const id = Number(row.id);
         const attempts = Number(row.attempts);
@@ -308,20 +309,24 @@ export class EventStore {
             stamp: this.nextRetryStamp() };
           deadlines.set(id, cached);
         }
-        if (remaining > backoff) {
-          // Written while the wall clock ran ahead, or read after it moved back.
-          await conn.query(
-            "UPDATE events SET next_retry_at = ? WHERE id = ? AND next_retry_at = ?",
-            [now + backoff, id, row.next_retry_at],
-          );
-          repaired += 1;
-        }
+        // Written while the wall clock ran ahead, or read after it moved back.
+        if (remaining > backoff) repairs.set(backoff, [...(repairs.get(backoff) ?? []), id]);
         if (cached.deadline <= monotonicNow) due.push({ id, order: cached.order, group: Boolean(Number(row.is_group)) });
       }
       // Rows that left retry (sending, sent, exhausted or reconciled) no longer need a
       // deadline. A claimed row keeps its expired one until its next attempt starts, so a
       // dispatch that fails before markBatchSending can be reclaimed without a new wait.
       for (const [id, entry] of deadlines) if (!seen.has(id) && entry.stamp < sweepStamp) deadlines.delete(id);
+      // At most one round trip per backoff step while the candidate locks are held,
+      // however many rows a backward clock jump skewed. A deadline only moves earlier.
+      let repaired = 0;
+      for (const [backoff, ids] of repairs) {
+        await conn.query(
+          `UPDATE events SET next_retry_at = ? WHERE id IN (${ids.map(() => "?").join(",")}) AND next_retry_at > ?`,
+          [now + backoff, ...ids, now + backoff],
+        );
+        repaired += ids.length;
+      }
       if (repaired > 0) {
         this.onWarn?.(`retry clock: ${repaired} persisted retry deadline(s) exceeded their backoff ` +
           `and were rebased to the current wall clock (agent=${agent})`);
