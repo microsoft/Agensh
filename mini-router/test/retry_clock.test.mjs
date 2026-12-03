@@ -12,7 +12,9 @@ function fixture() {
   const rows = [];
   const warnings = [];
   const faults = []; // SQL prefixes that fail once, as a dropped connection would
-  const hooks = {}; // hooks.candidates runs while the locking candidate query "waits"
+  // hooks.candidates runs while the locking candidate query "waits"; hooks.afterCandidates
+  // runs once its result is fixed, as other work in this process would mid-sweep.
+  const hooks = {};
 
   const store = Object.create(EventStore.prototype);
   Object.defineProperty(store, "onWarn", { value: (msg) => warnings.push(msg) });
@@ -40,11 +42,13 @@ function fixture() {
       assert.match(compact, /FOR UPDATE$/);
       hooks.candidates?.();
       const [agent, max] = params;
-      return [rows.filter((row) => row.agent === agent && ["failed", "retrying"].includes(row.state)
+      const found = rows.filter((row) => row.agent === agent && ["failed", "retrying"].includes(row.state)
         && row.attempts < max && row.next_retry_at !== null)
         .sort((a, b) => a.id - b.id)
         .map((row) => ({ id: row.id, attempts: row.attempts, next_retry_at: row.next_retry_at,
-          is_group: row.group ? 1 : 0 })), []];
+          is_group: row.group ? 1 : 0 }));
+      await hooks.afterCandidates?.(); // runs after the read, before the sweep finishes
+      return [found, []];
     }
     if (compact === "UPDATE events SET next_retry_at = ? WHERE id = ? AND next_retry_at = ?") {
       const row = byId(params[1]);
@@ -230,4 +234,17 @@ test("#36 default clocks are read after the candidate locks are held", async (t)
   assert.deepEqual(await f.claim(T + 130_000, M + 130_000), [], "backoff counted from before the lock wait");
   assert.deepEqual(await f.claim(T + 159_999, M + 159_999), []);
   assert.deepEqual(await f.claim(T + 160_000, M + 160_000), [1]);
+});
+
+test("#36 a failure recorded during a sweep keeps its deadline", async () => {
+  const f = fixture();
+  f.add(1);
+  // The sweep's candidate read misses row 1, still sending, which then fails mid-sweep.
+  f.hooks.afterCandidates = async () => {
+    f.hooks.afterCandidates = undefined;
+    await f.store.markFailed(1, "boom", T, M);
+  };
+  assert.deepEqual(await f.claim(T, M), []);
+  assert.deepEqual(await f.claim(T, M + 999), []);
+  assert.deepEqual(await f.claim(T, M + 1_000), [1], "the sweep pruned the new deadline");
 });

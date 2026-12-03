@@ -49,6 +49,8 @@ interface RetryDeadline {
   deadline: number;
   /** Monotonic sort key among due rows: earliest original deadline first. */
   order: number;
+  /** Write sequence number; a sweep prunes only entries older than its candidate read. */
+  stamp: number;
 }
 
 export class EventStore {
@@ -57,6 +59,7 @@ export class EventStore {
   // for the attempt they were set for. Wall-clock next_retry_at stays persisted for
   // restarts, but only bounds the rebuilt delay.
   private retryDeadlines?: Map<number, RetryDeadline>;
+  private retryStamp?: number;
 
   constructor(uri: string, private readonly onWarn?: (msg: string) => void) {
     this.pool = createPool({ uri, connectionLimit: 4 });
@@ -64,6 +67,10 @@ export class EventStore {
 
   private deadlines(): Map<number, RetryDeadline> {
     return (this.retryDeadlines ??= new Map());
+  }
+
+  private nextRetryStamp(): number {
+    return (this.retryStamp = (this.retryStamp ?? 0) + 1);
   }
 
   async ensureSchema(): Promise<void> {
@@ -251,7 +258,7 @@ export class EventStore {
     if (next === null || result.affectedRows !== 1) this.deadlines().delete(id);
     else {
       const deadline = monotonicNow + retryBackoffMs(newAttempts);
-      this.deadlines().set(id, { attempts: newAttempts, deadline, order: deadline });
+      this.deadlines().set(id, { attempts: newAttempts, deadline, order: deadline, stamp: this.nextRetryStamp() });
     }
   }
 
@@ -266,6 +273,9 @@ export class EventStore {
     try {
       // Lock every retry candidate until its claim and payload read are complete.
       await conn.beginTransaction();
+      // A deadline written after this point (a failure recorded while the sweep runs)
+      // may belong to a row the candidate read missed, so pruning must keep it.
+      const sweepStamp = this.nextRetryStamp();
       const [candidates] = await conn.query<RowDataPacket[]>(
         `SELECT id, attempts, next_retry_at, ${GROUP_CHAT_SQL} AS is_group FROM events
            WHERE agent = ? AND state IN ('failed','retrying')
@@ -294,7 +304,8 @@ export class EventStore {
           // wall clock cannot say how much real time has passed, so wait one full backoff
           // rather than risk an early retry. The persisted deadline, capped at the
           // backoff and kept signed, still orders rows so the most overdue goes first.
-          cached = { attempts, deadline: monotonicNow + backoff, order: monotonicNow + Math.min(remaining, backoff) };
+          cached = { attempts, deadline: monotonicNow + backoff, order: monotonicNow + Math.min(remaining, backoff),
+            stamp: this.nextRetryStamp() };
           deadlines.set(id, cached);
         }
         if (remaining > backoff) {
@@ -310,7 +321,7 @@ export class EventStore {
       // Rows that left retry (sending, sent, exhausted or reconciled) no longer need a
       // deadline. A claimed row keeps its expired one until its next attempt starts, so a
       // dispatch that fails before markBatchSending can be reclaimed without a new wait.
-      for (const id of deadlines.keys()) if (!seen.has(id)) deadlines.delete(id);
+      for (const [id, entry] of deadlines) if (!seen.has(id) && entry.stamp < sweepStamp) deadlines.delete(id);
       if (repaired > 0) {
         this.onWarn?.(`retry clock: ${repaired} persisted retry deadline(s) exceeded their backoff ` +
           `and were rebased to the current wall clock (agent=${agent})`);
