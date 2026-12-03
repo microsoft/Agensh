@@ -187,6 +187,8 @@ async function main(): Promise<void> {
         ...(env.mattermostHostHeader ? { hostHeader: env.mattermostHostHeader } : {}),
         ...(process.env.HUMAN_USERNAME ? { human: process.env.HUMAN_USERNAME } : {}),
         ...(process.env.EVENT_CONTEXT ? { eventContext: process.env.EVENT_CONTEXT } : {}),
+        ...(process.env.MATTERMOST_CATCHUP_LOOKBACK_MS
+          ? { initialLookbackMs: Number(process.env.MATTERMOST_CATCHUP_LOOKBACK_MS) } : {}),
         onIngest: (n) => {
           log("info", `mattermost ingested ${n} events; waking dispatcher`);
           dispatcher.wake();
