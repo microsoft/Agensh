@@ -11,12 +11,19 @@ const HOUR = 3_600_000;
 function fixture() {
   const rows = [];
   const warnings = [];
+  const faults = []; // SQL prefixes that fail once, as a dropped connection would
+
   const store = Object.create(EventStore.prototype);
   Object.defineProperty(store, "onWarn", { value: (msg) => warnings.push(msg) });
   const byId = (id) => rows.find((row) => row.id === Number(id));
   const inList = (params) => params.map(Number);
   async function query(sql, params = []) {
     const compact = sql.replace(/\s+/g, " ").trim();
+    const fault = faults.findIndex((prefix) => compact.startsWith(prefix));
+    if (fault >= 0) {
+      faults.splice(fault, 1);
+      throw new Error(`injected failure: ${compact.slice(0, 40)}`);
+    }
     if (compact === "SELECT attempts FROM events WHERE id = ?") {
       const row = byId(params[0]);
       return [row ? [{ attempts: row.attempts }] : [], []];
@@ -71,7 +78,7 @@ function fixture() {
     for (const id of ids) send(rows.find((row) => row.id === id));
     return ids;
   };
-  return { store, rows, warnings, add, send, claim };
+  return { store, rows, warnings, faults, add, send, claim };
 }
 
 test("#36 a forward jump followed by correction does not strand a 5s retry", async () => {
@@ -148,4 +155,33 @@ test("#36 ordinary operation keeps the 1s/5s/30s/120s schedule", async () => {
   assert.equal(row.attempts, MAX_ATTEMPTS);
   assert.equal(row.next_retry_at, null);
   assert.deepEqual(await f.claim(T + mono + HOUR, mono + HOUR), []);
+});
+
+test("#36 a deadline cached for an earlier attempt is not reused", async () => {
+  const f = fixture();
+  const row = f.add(1);
+  await f.store.markFailed(1, "boom", T, M); // this router caches attempt 1, due at M + 1s
+  // Another router retries the row and records the next failure before our next sweep.
+  Object.assign(row, { state: "failed", attempts: 2, next_retry_at: T + 1_100 + 5_000 });
+  assert.deepEqual(await f.claim(T + 1_100, M + 1_100), [], "reused the expired attempt-1 deadline");
+  assert.deepEqual(await f.claim(T + 6_100, M + 6_100), [1]);
+});
+
+test("#36 after a restart the most overdue row still wins the batch cap", async () => {
+  const f = fixture();
+  f.add(1, { state: "failed", attempts: 1, next_retry_at: T - 1_000 });
+  f.add(2, { state: "failed", attempts: 1, next_retry_at: T - 10_000 });
+  assert.deepEqual(await f.claim(T, M, 1), [2]);
+  assert.deepEqual(await f.claim(T, M + 1, 1), [1]);
+});
+
+test("#36 a rolled-back claim keeps the elapsed deadline", async () => {
+  const f = fixture();
+  f.add(1);
+  await f.store.markFailed(1, "boom", T, M);
+  f.faults.push("SELECT id, payload FROM events WHERE id IN");
+  await assert.rejects(f.claim(T, M + 1_500), /injected failure/);
+  f.rows[0].state = "failed"; // the transaction rolled back the retrying claim
+  // Frozen wall clock: only the kept monotonic deadline can make the row due now.
+  assert.deepEqual(await f.claim(T, M + 1_600), [1], "a rollback restarted the backoff");
 });
