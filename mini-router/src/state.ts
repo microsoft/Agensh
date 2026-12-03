@@ -257,9 +257,9 @@ export class EventStore {
 
   async claimRetryReady(
     agent: string,
-    now: number = Date.now(),
+    now?: number,
     limit: number = 16,
-    monotonicNow: number = performance.now(),
+    monotonicNow?: number,
   ): Promise<EventRow[]> {
     const cap = Math.max(1, Math.min(1000, Math.floor(limit)));
     const conn = await this.pool.getConnection();
@@ -274,6 +274,10 @@ export class EventStore {
            FOR UPDATE`,
         [agent, MAX_ATTEMPTS],
       );
+      // Read the clocks only once the locks are held: a failure another router records
+      // while this sweep waits must not have its backoff counted from before the wait.
+      now ??= Date.now();
+      monotonicNow ??= performance.now();
       const deadlines = this.deadlines();
       const seen = new Set<number>();
       const due: { id: number; order: number; group: boolean }[] = [];

@@ -12,6 +12,7 @@ function fixture() {
   const rows = [];
   const warnings = [];
   const faults = []; // SQL prefixes that fail once, as a dropped connection would
+  const hooks = {}; // hooks.candidates runs while the locking candidate query "waits"
 
   const store = Object.create(EventStore.prototype);
   Object.defineProperty(store, "onWarn", { value: (msg) => warnings.push(msg) });
@@ -37,6 +38,7 @@ function fixture() {
     }
     if (compact.startsWith("SELECT id, attempts, next_retry_at,")) {
       assert.match(compact, /FOR UPDATE$/);
+      hooks.candidates?.();
       const [agent, max] = params;
       return [rows.filter((row) => row.agent === agent && ["failed", "retrying"].includes(row.state)
         && row.attempts < max && row.next_retry_at !== null)
@@ -78,7 +80,7 @@ function fixture() {
     for (const id of ids) send(rows.find((row) => row.id === id));
     return ids;
   };
-  return { store, rows, warnings, faults, add, send, claim };
+  return { store, rows, warnings, faults, hooks, add, send, claim };
 }
 
 test("#36 a forward jump followed by correction does not strand a 5s retry", async () => {
@@ -208,4 +210,24 @@ test("#36 a claimed row whose dispatch fails before sending is reclaimed at once
   assert.equal(f.rows[0].state, "retrying");
   // Frozen wall clock: only the kept monotonic deadline can make the row due now.
   assert.deepEqual(await f.claim(T, M + 1_600), [1], "a claim restarted the backoff");
+});
+
+test("#36 default clocks are read after the candidate locks are held", async (t) => {
+  const f = fixture();
+  let wall = T;
+  let mono = M;
+  t.mock.method(Date, "now", () => wall);
+  t.mock.method(performance, "now", () => mono);
+  const row = f.add(1, { attempts: 4 });
+  // The sweep blocks on the row lock while another router records the fourth failure.
+  f.hooks.candidates = () => {
+    f.hooks.candidates = undefined;
+    wall += 40_000;
+    mono += 40_000;
+    Object.assign(row, { state: "failed", next_retry_at: wall + 120_000 });
+  };
+  assert.deepEqual((await f.store.claimRetryReady("worker")).map((r) => r.id), []);
+  assert.deepEqual(await f.claim(T + 130_000, M + 130_000), [], "backoff counted from before the lock wait");
+  assert.deepEqual(await f.claim(T + 159_999, M + 159_999), []);
+  assert.deepEqual(await f.claim(T + 160_000, M + 160_000), [1]);
 });
