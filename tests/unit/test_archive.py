@@ -98,7 +98,7 @@ class ArchiveFailureTest(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in self.directory.iterdir()), ['manifest.json'])
 
     def test_digest_failure_leaves_no_temporary_artifact(self):
-        with mock.patch.object(archive, '_digest', side_effect=OSError(errno.EIO, 'I/O error')):
+        with mock.patch.object(archive, '_digest_stream', side_effect=OSError(errno.EIO, 'I/O error')):
             with self.assertRaises(OSError):
                 self.save()
         self.assertEqual(self.manifest()['status'], 'failed')
@@ -125,6 +125,47 @@ class ArchiveFailureTest(unittest.TestCase):
         self.assertEqual(manifest['status'], 'complete')
         self.assertIsNone(manifest.get('error'))
         self.assertEqual(archive.check(self.data), [])
+
+    def symlinked_destination(self):
+        # A sentinel outside the archive tree that cleanup must never touch.
+        outside = self.root / 'outside'
+        outside.mkdir()
+        sentinel = outside / 'state.tar.gz.tmp'
+        sentinel.write_bytes(b'owned by someone else')
+        link = self.root / 'link'
+        link.symlink_to(outside, target_is_directory=True)
+        return link, sentinel
+
+    def test_rejected_symlink_destination_is_not_cleaned_up(self):
+        link, sentinel = self.symlinked_destination()
+        with mock.patch('sys.stderr'):
+            with self.assertRaises(ValueError):
+                archive.save(link, self.home, self.work)
+        self.assertEqual(sentinel.read_bytes(), b'owned by someone else')
+
+    def test_destination_swapped_after_validation_is_refused(self):
+        link, sentinel = self.symlinked_destination()
+        # Model a parent replaced by a symlink between validation and use.
+        with mock.patch.object(Path, 'resolve', lambda path, strict=False: path), mock.patch('sys.stderr'):
+            with self.assertRaises(OSError):
+                archive.save(link, self.home, self.work)
+        self.assertEqual(sentinel.read_bytes(), b'owned by someone else')
+        self.assertEqual(sorted(path.name for path in sentinel.parent.iterdir()), ['state.tar.gz.tmp'],
+                         'nothing may be written through the swapped parent')
+
+    def test_failing_stderr_does_not_mask_error_or_skip_failure_manifest(self):
+        broken = mock.Mock()
+        broken.write.side_effect = BrokenPipeError(errno.EPIPE, 'Broken pipe')
+        real_unlink = os.unlink
+        def unlink(path, *args, **kwargs):
+            if str(path).endswith('state.tar.gz.tmp'):
+                raise OSError(errno.EIO, 'I/O error')
+            return real_unlink(path, *args, **kwargs)
+        with mock.patch.object(tarfile.TarFile, 'add', enospc_after_partial_write),                 mock.patch.object(archive.os, 'unlink', unlink), mock.patch('sys.stderr', broken):
+            with self.assertRaises(OSError) as raised:
+                self.save()
+        self.assertEqual(raised.exception.errno, errno.ENOSPC)
+        self.assertEqual(self.manifest()['status'], 'failed', 'a reporting failure skipped publication')
 
     def test_check_reports_leftover_temporary_files_with_sizes(self):
         self.save()
