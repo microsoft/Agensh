@@ -42,18 +42,27 @@ export const MARK_BATCH_SENT_SQL = `UPDATE events FORCE INDEX (ix_batch_state)
   SET state='sent', sent_at = ?
   WHERE batch_id = ? AND state = 'sending'`;
 
+interface RetryDeadline {
+  /** The attempt this deadline was set for; a different attempt invalidates it. */
+  attempts: number;
+  /** Monotonic time from which the row may be retried. */
+  deadline: number;
+  /** Monotonic sort key among due rows: earliest original deadline first. */
+  order: number;
+}
+
 export class EventStore {
   private pool: Pool;
   // Retry deadlines on this process's monotonic clock, keyed by event ID and valid only
   // for the attempt they were set for. Wall-clock next_retry_at stays persisted for
   // restarts, but only bounds the rebuilt delay.
-  private retryDeadlines?: Map<number, { attempts: number; deadline: number }>;
+  private retryDeadlines?: Map<number, RetryDeadline>;
 
   constructor(uri: string, private readonly onWarn?: (msg: string) => void) {
     this.pool = createPool({ uri, connectionLimit: 4 });
   }
 
-  private deadlines(): Map<number, { attempts: number; deadline: number }> {
+  private deadlines(): Map<number, RetryDeadline> {
     return (this.retryDeadlines ??= new Map());
   }
 
@@ -240,7 +249,10 @@ export class EventStore {
     );
     // Real elapsed time, not the wall clock, decides when this process retries.
     if (next === null || result.affectedRows !== 1) this.deadlines().delete(id);
-    else this.deadlines().set(id, { attempts: newAttempts, deadline: monotonicNow + retryBackoffMs(newAttempts) });
+    else {
+      const deadline = monotonicNow + retryBackoffMs(newAttempts);
+      this.deadlines().set(id, { attempts: newAttempts, deadline, order: deadline });
+    }
   }
 
   async claimRetryReady(
@@ -264,7 +276,7 @@ export class EventStore {
       );
       const deadlines = this.deadlines();
       const seen = new Set<number>();
-      const due: { id: number; deadline: number; group: boolean }[] = [];
+      const due: { id: number; order: number; group: boolean }[] = [];
       let repaired = 0;
       for (const row of candidates) {
         const id = Number(row.id);
@@ -272,13 +284,14 @@ export class EventStore {
         const backoff = retryBackoffMs(attempts);
         const remaining = Number(row.next_retry_at) - now;
         seen.add(id);
-        let deadline = deadlines.get(id)?.attempts === attempts ? deadlines.get(id)!.deadline : undefined;
-        if (deadline === undefined) {
-          // Unknown for this attempt (restart, or another router failed it since): rebuild
-          // from the persisted deadline, capped at this attempt's backoff. An overdue row
-          // keeps how overdue it is, so the batch cap still favors the earliest deadline.
-          deadline = monotonicNow + Math.min(remaining, backoff);
-          deadlines.set(id, { attempts, deadline });
+        let cached = deadlines.get(id);
+        if (cached?.attempts !== attempts) {
+          // Unknown for this attempt (restart, or another router failed it since). The
+          // wall clock cannot say how much real time has passed, so wait one full backoff
+          // rather than risk an early retry. The persisted deadline, capped at the
+          // backoff and kept signed, still orders rows so the most overdue goes first.
+          cached = { attempts, deadline: monotonicNow + backoff, order: monotonicNow + Math.min(remaining, backoff) };
+          deadlines.set(id, cached);
         }
         if (remaining > backoff) {
           // Written while the wall clock ran ahead, or read after it moved back.
@@ -288,15 +301,17 @@ export class EventStore {
           );
           repaired += 1;
         }
-        if (deadline <= monotonicNow) due.push({ id, deadline, group: Boolean(Number(row.is_group)) });
+        if (cached.deadline <= monotonicNow) due.push({ id, order: cached.order, group: Boolean(Number(row.is_group)) });
       }
-      // Rows that left retry (sent, exhausted or reconciled) no longer need a deadline.
+      // Rows that left retry (sending, sent, exhausted or reconciled) no longer need a
+      // deadline. A claimed row keeps its expired one until its next attempt starts, so a
+      // dispatch that fails before markBatchSending can be reclaimed without a new wait.
       for (const id of deadlines.keys()) if (!seen.has(id)) deadlines.delete(id);
       if (repaired > 0) {
         this.onWarn?.(`retry clock: ${repaired} persisted retry deadline(s) exceeded their backoff ` +
           `and were rebased to the current wall clock (agent=${agent})`);
       }
-      const order = (a: typeof due[number], b: typeof due[number]) => a.deadline - b.deadline || a.id - b.id;
+      const order = (a: typeof due[number], b: typeof due[number]) => a.order - b.order || a.id - b.id;
       const picks = [
         ...due.filter((d) => !d.group).sort(order).slice(0, cap),
         ...due.filter((d) => d.group).sort((a, b) => a.id - b.id),
@@ -317,8 +332,6 @@ export class EventStore {
         ids,
       );
       await conn.commit();
-      // Only a committed claim consumes the deadlines; a rollback keeps them for the next sweep.
-      for (const id of ids) deadlines.delete(id);
       return rows.map(toEventRow);
     } catch (e) {
       await conn.rollback();

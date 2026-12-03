@@ -115,17 +115,27 @@ test("#36 wall-clock jumps in either direction neither retry early nor starve", 
   }
 });
 
-test("#36 restart rebuilds a remaining delay bounded by the attempt's backoff", async () => {
+test("#36 restart waits one full backoff and repairs skewed deadlines", async () => {
   const f = fixture();
-  // Persisted by an earlier process: one deadline skewed an hour ahead, one 2s away.
+  // Persisted by an earlier process: skewed an hour ahead, 2s away, and overdue.
   f.add(1, { state: "failed", attempts: 2, next_retry_at: T + HOUR });
   f.add(2, { state: "failed", attempts: 2, next_retry_at: T + 2_000 });
   f.add(3, { state: "failed", attempts: 1, next_retry_at: T - 10_000 });
-  assert.deepEqual(await f.claim(T, M), [3], "an overdue row is retried at once");
+  assert.deepEqual(await f.claim(T, M), [], "the wall clock alone cannot prove a backoff elapsed");
   assert.equal(f.rows[0].next_retry_at, T + 5_000, "the skewed deadline is repaired");
-  assert.deepEqual(await f.claim(T, M + 2_000), [2]);
+  assert.deepEqual(await f.claim(T, M + 999), []);
+  assert.deepEqual(await f.claim(T, M + 1_000), [3]);
   assert.deepEqual(await f.claim(T, M + 4_999), []);
-  assert.deepEqual(await f.claim(T, M + 5_000), [1]);
+  assert.deepEqual(await f.claim(T, M + 5_000), [1, 2]);
+});
+
+test("#36 a forward jump before this router sees the failure does not retry early", async () => {
+  const f = fixture();
+  // Another router failed the row at T; this one first sees it after a one-hour jump.
+  f.add(1, { state: "failed", attempts: 2, next_retry_at: T + 5_000 });
+  assert.deepEqual(await f.claim(T + HOUR, M), [], "retried before any real backoff elapsed");
+  assert.deepEqual(await f.claim(T + HOUR, M + 4_999), []);
+  assert.deepEqual(await f.claim(T + HOUR, M + 5_000), [1]);
 });
 
 test("#36 claims keep deterministic order, the batch cap and the attempt limit", async () => {
@@ -134,8 +144,9 @@ test("#36 claims keep deterministic order, the batch cap and the attempt limit",
   f.add(5, { state: "failed", attempts: MAX_ATTEMPTS, next_retry_at: T - 1 });
   f.add(6, { state: "failed", attempts: 1, next_retry_at: T - 1, group: true });
   f.add(7, { state: "failed", attempts: 1, next_retry_at: T - 1, group: true });
-  assert.deepEqual(await f.claim(T, M, 2), [1, 2, 6, 7], "cap applies to non-group rows only");
-  assert.deepEqual(await f.claim(T, M + 1, 2), [3, 4]);
+  assert.deepEqual(await f.claim(T, M), [], "rebuilt deadlines wait one backoff");
+  assert.deepEqual(await f.claim(T, M + 1_000, 2), [1, 2, 6, 7], "cap applies to non-group rows only");
+  assert.deepEqual(await f.claim(T, M + 1_001, 2), [3, 4]);
   assert.equal(f.rows.find((row) => row.id === 5).state, "failed", "exhausted rows never retry");
 });
 
@@ -171,8 +182,9 @@ test("#36 after a restart the most overdue row still wins the batch cap", async 
   const f = fixture();
   f.add(1, { state: "failed", attempts: 1, next_retry_at: T - 1_000 });
   f.add(2, { state: "failed", attempts: 1, next_retry_at: T - 10_000 });
-  assert.deepEqual(await f.claim(T, M, 1), [2]);
-  assert.deepEqual(await f.claim(T, M + 1, 1), [1]);
+  assert.deepEqual(await f.claim(T, M), []);
+  assert.deepEqual(await f.claim(T, M + 1_000, 1), [2]);
+  assert.deepEqual(await f.claim(T, M + 1_001, 1), [1]);
 });
 
 test("#36 a rolled-back claim keeps the elapsed deadline", async () => {
@@ -184,4 +196,16 @@ test("#36 a rolled-back claim keeps the elapsed deadline", async () => {
   f.rows[0].state = "failed"; // the transaction rolled back the retrying claim
   // Frozen wall clock: only the kept monotonic deadline can make the row due now.
   assert.deepEqual(await f.claim(T, M + 1_600), [1], "a rollback restarted the backoff");
+});
+
+test("#36 a claimed row whose dispatch fails before sending is reclaimed at once", async () => {
+  const f = fixture();
+  f.add(1);
+  await f.store.markFailed(1, "boom", T, M);
+  // Claimed and committed, but the dispatcher never marks it sending: it stays retrying.
+  const claimed = await f.store.claimRetryReady("worker", T, 16, M + 1_500);
+  assert.deepEqual(claimed.map((row) => row.id), [1]);
+  assert.equal(f.rows[0].state, "retrying");
+  // Frozen wall clock: only the kept monotonic deadline can make the row due now.
+  assert.deepEqual(await f.claim(T, M + 1_600), [1], "a claim restarted the backoff");
 });

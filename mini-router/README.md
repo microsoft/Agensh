@@ -63,8 +63,10 @@ then `retrying` when due, with at most five recorded attempts. Interrupted
 `sending` rows are reconciled as described below, not blindly returned to pending.
 Retry backoff (1s, 5s, 30s, 120s) is measured on the router's monotonic clock,
 so wall-clock jumps or a frozen clock cannot strand or hasten a retry. The
-wall-clock `next_retry_at` is still persisted. After a restart it only sets the
-remaining delay, capped at that attempt's backoff. A stored deadline further
+wall-clock `next_retry_at` is still persisted, but it cannot prove how much real
+time has passed. So a router that did not record the failure itself (after a
+restart, or when another router failed the row) waits one full backoff, and the
+stored deadline only decides which due row goes first. A stored deadline further
 ahead than one backoff is rebased, and a `retry clock` warning is logged.
 Normal delivery and retries share one serialization chain. The ACP session ID is stored under
 `acp_session_id:<harness>` in `agent_kv`; native rollouts remain in worker HOME.
