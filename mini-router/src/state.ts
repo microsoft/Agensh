@@ -310,7 +310,11 @@ export class EventStore {
           deadlines.set(id, cached);
         }
         // Written while the wall clock ran ahead, or read after it moved back.
-        if (remaining > backoff) repairs.set(backoff, [...(repairs.get(backoff) ?? []), id]);
+        if (remaining > backoff) {
+          let group = repairs.get(backoff);
+          if (!group) repairs.set(backoff, (group = []));
+          group.push(id);
+        }
         if (cached.deadline <= monotonicNow) due.push({ id, order: cached.order, group: Boolean(Number(row.is_group)) });
       }
       // Rows that left retry (sending, sent, exhausted or reconciled) no longer need a
