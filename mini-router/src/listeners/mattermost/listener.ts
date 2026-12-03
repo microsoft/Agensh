@@ -155,6 +155,8 @@ export class MattermostListener {
         // `since` matches edits and deletions too, so advance by the latest change.
         const changedAt = Math.max(...["create_at", "update_at", "edit_at", "delete_at"]
           .map((key) => Number(p[key] ?? 0)).filter(Number.isFinite));
+        // Paging returns whole pages; posts unchanged since the window began are history.
+        if (changedAt <= since) return true;
         if (!(this.selfId && p.user_id === this.selfId)) {
           const ev: MattermostWsEvent = {
             event: "posted",

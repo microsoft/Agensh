@@ -310,7 +310,8 @@ test("#35 a capped since response falls back to paging back through the window",
   assert.equal(requests[0], requests[1], "the retried poll keeps its lower bound");
   const key = (item) => `mattermost:post:${item.id}:0`;
   assert.deepEqual(burst.filter((item) => !stored.has(key(item))), [], "posts beyond the 1000-post cap were missed");
-  assert.equal(stored.has(key(old[0])), false, "walked past the catch-up window");
+  assert.deepEqual(old.filter((item) => stored.has(key(item))).map((item) => item.id), [],
+    "queued unchanged posts from before the catch-up window");
   assert.deepEqual(pages.slice(-8), [0, 1, 2, 3, 4, 5, 6, 7], "stops at the first page older than the window");
   assert.equal(Number([...cursors.values()][0]), now - 30_000 + 1_499);
 });
