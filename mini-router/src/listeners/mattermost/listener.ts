@@ -110,12 +110,15 @@ export class MattermostListener {
       if (stored !== null) {
         this.cursor = this.persistedCursor = stored;
       } else {
-        // First start: an explicit window on the server's clock, not the router's.
-        if (serverNow === null) await getJson("/api/v4/system/ping").catch(() => undefined);
+        // First start: an explicit window on the server's clock, not the router's. A failed
+        // request fails this poll and leaves the cursor unset; only a server that answers
+        // without a usable Date falls back to the local clock.
+        if (serverNow === null) await getJson("/api/v4/system/ping");
         const configured = this.opts.initialLookbackMs;
         const lookback = configured !== undefined && Number.isFinite(configured) && configured >= 0
           ? configured : DEFAULT_INITIAL_LOOKBACK_MS;
-        this.cursor = Math.max(0, (serverNow ?? Date.now()) - lookback);
+        // Whole milliseconds, so the stored cursor always parses back on restart.
+        this.cursor = Math.max(0, Math.floor((serverNow ?? Date.now()) - lookback));
       }
     }
     // Pin the lower bound for this poll: retrying a failed page must not move it.

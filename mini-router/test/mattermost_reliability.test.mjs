@@ -43,10 +43,12 @@ async function catchupFixture(t, posts, failAt, options = {}) {
   const errors = [];
   let ingests = 0;
   const baseUrl = await listen(t, createServer((request, response) => {
+    if (options.down?.()) { response.writeHead(503).end(); return; }
     if (options.serverNow) response.setHeader("Date", new Date(options.serverNow()).toUTCString());
     const url = new URL(request.url, "http://fixture");
     let result;
     if (url.pathname === "/api/v4/users/me") result = { id: "self" };
+    else if (url.pathname === "/api/v4/system/ping") result = { status: "OK" };
     else if (url.pathname === "/api/v4/users/me/teams") result = [{ id: "team" }];
     else if (url.pathname.endsWith("/channels")) result = [{ id: "c1", type: "O", name: "test" }];
     else if (url.pathname === "/api/v4/channels/c1/posts") {
@@ -61,6 +63,7 @@ async function catchupFixture(t, posts, failAt, options = {}) {
   }));
   const listener = new MattermostListener({
     agent: "worker", baseUrl, token: "dummy",
+    ...(options.initialLookbackMs !== undefined ? { initialLookbackMs: options.initialLookbackMs } : {}),
     state: { async ingest(event) {
       ingests += 1;
       if (ingests === failAt) throw new Error("injected durable ingest failure");
@@ -258,4 +261,30 @@ test("#30 pongs keep a healthy connection alive and abort closes it promptly", a
   assert.equal((await resultWithin(connection, 20)).kind, "pending");
   controller.abort();
   assert.equal((await resultWithin(connection, 200)).kind, "closed");
+});
+
+test("#35 a first poll during a server outage does not pin the cursor to the local clock", async (t) => {
+  const realNow = Date.now;
+  const serverTime = realNow();
+  Date.now = () => serverTime + 60 * MINUTE; // router an hour ahead
+  t.after(() => { Date.now = realNow; });
+  let down = true;
+  const { listener, stored, cursors } = await catchupFixture(t, [post("recent", serverTime - MINUTE)], 0,
+    { serverNow: () => serverTime, down: () => down });
+  await assert.rejects(listener.pollOnce());
+  down = false;
+  await listener.pollOnce();
+  assert.equal(stored.size, 1, "the outage pinned the window to the skewed local clock");
+  assert.ok(durable(cursors) <= serverTime, "a cursor ahead of the server was persisted");
+});
+
+test("#35 a fractional lookback still stores a cursor that resumes after restart", async (t) => {
+  const cursors = new Map();
+  const first = await catchupFixture(t, [], 0, { cursors, initialLookbackMs: 600_000.5 });
+  await first.listener.pollOnce();
+  const saved = cursors.get("worker/mattermost");
+  assert.match(saved, /^\d+$/);
+  const second = await catchupFixture(t, [], 0, { cursors });
+  await second.listener.pollOnce();
+  assert.equal(second.requests[0], Number(saved) - CATCHUP_OVERLAP_MS, "restart did not resume the cursor");
 });
