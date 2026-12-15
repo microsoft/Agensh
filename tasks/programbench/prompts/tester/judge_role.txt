@@ -1,0 +1,4 @@
+The workers are rebuilding a program from scratch to reproduce the reference
+program's behavior. Several independent testers have just written
+reference-derived tests for their implementation, each starting from the same
+earlier suite.

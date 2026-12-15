@@ -1,0 +1,21 @@
+{
+  "suite": "deepswe-hard.yaml",
+  "tasks_dir": "/absolute/path/to/pinned/deep-swe/tasks",
+  "run_dir": "/absolute/path/to/new/deepswe-run",
+  "model_env_file": "/absolute/path/to/experiment-upstream.env",
+  "model": "gpt-6.2-sol",
+  "provider": "openai",
+  "wire_model": "",
+  "copilot_version": "latest",
+  "reasoning_effort": "high",
+  "max_prompt_tokens": 272000,
+  "max_output_tokens": 128000,
+  "workers": [1, 2, 4],
+  "single_trials": 5,
+  "team_trials": 3,
+  "max_active_workers": 16,
+  "port_base": 62000,
+  "docker": ["sudo", "-n", "docker"],
+  "harbor": ["uv", "run", "harbor"],
+  "images": {}
+}

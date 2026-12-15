@@ -1,0 +1,73 @@
+{
+  "mcpServers": {
+    "gitea": {
+      "type": "stdio",
+      "timeout": "${MCP_TOOL_TIMEOUT_MS}",
+      "deferTools": "never",
+      "command": "${AGENT_NODE}",
+      "args": [
+        "/opt/agensh/mcp/notice_shim.cjs",
+        "--",
+        "/usr/local/bin/gitea-mcp",
+        "-t",
+        "stdio"
+      ],
+      "env": {
+        "MCP_SERVER_NAME": "gitea",
+        "MCP_TOOL_POLICY_FILE": "/opt/agensh/config/mcp_allowed_tools.json",
+        "MCP_TOOL_METADATA_FILE": "/opt/agensh/config/mcp_tool_metadata.json",
+        "BOARD_SERVICE_URL": "${BOARD_SERVICE_URL}",
+        "AGENT_NAME": "${AGENT_NAME}",
+        "GITEA_HOST": "${GITEA_HOST}",
+        "GITEA_ACCESS_TOKEN": "${GITEA_TOKEN}",
+        "GITEA_INSECURE": "true",
+        "MCP_TOOL_PREFIX": "${MCP_GITEA}"
+      }
+    },
+    "mattermost": {
+      "type": "stdio",
+      "timeout": "${MCP_TOOL_TIMEOUT_MS}",
+      "deferTools": "never",
+      "command": "${AGENT_NODE}",
+      "args": [
+        "/opt/agensh/mcp/notice_shim.cjs",
+        "--",
+        "/usr/local/bin/mcp-server-mattermost"
+      ],
+      "env": {
+        "MCP_SERVER_NAME": "mattermost",
+        "MCP_TOOL_POLICY_FILE": "/opt/agensh/config/mcp_allowed_tools.json",
+        "MCP_TOOL_METADATA_FILE": "/opt/agensh/config/mcp_tool_metadata.json",
+        "BOARD_SERVICE_URL": "${BOARD_SERVICE_URL}",
+        "AGENT_NAME": "${AGENT_NAME}",
+        "MATTERMOST_URL": "${MATTERMOST_HOST}",
+        "MATTERMOST_TOKEN": "${MATTERMOST_TOKEN}",
+        "MATTERMOST_LOG_LEVEL": "WARNING",
+        "MATTERMOST_LOG_FORMAT": "text",
+        "MATTERMOST_VERIFY_SSL": "false",
+        "MCP_TOOL_PREFIX": "${MCP_MATTERMOST}"
+      }
+    },
+    "board": {
+      "type": "stdio",
+      "timeout": "${MCP_TOOL_TIMEOUT_MS}",
+      "deferTools": "never",
+      "command": "${AGENT_NODE}",
+      "args": [
+        "/opt/agensh/mcp/notice_shim.cjs",
+        "--",
+        "${AGENT_NODE}",
+        "/opt/agensh/mcp/board.cjs"
+      ],
+      "env": {
+        "MCP_SERVER_NAME": "board",
+        "MCP_TOOL_POLICY_FILE": "/opt/agensh/config/mcp_allowed_tools.json",
+        "MCP_TOOL_METADATA_FILE": "/opt/agensh/config/mcp_tool_metadata.json",
+        "BOARD_SERVICE_URL": "${BOARD_SERVICE_URL}",
+        "AGENT_NAME": "${AGENT_NAME}",
+        "BOARD_IDS": "${BOARD_IDS}",
+        "MCP_TOOL_PREFIX": "${MCP_BOARD}"
+      }
+    }
+  }
+}

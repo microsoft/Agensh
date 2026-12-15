@@ -1,0 +1,17 @@
+# This assignment: discover implementation gaps
+
+The workers' implementation has been built into an executable at
+`${PROGRAM}`. Probe it alongside
+`/opt/pbench/executable` to discover gaps to cover, including partially
+implemented, failing, and missing behavior.
+
+Establish broad coverage of commands, options, formats,
+normal and unusual output modes, and errors. Write representative invocations,
+including empty/minimal inputs, boundaries, malformed
+data, and option ordering/interactions. Vary command shapes rather than using
+one fixed prefix. Add corner and bounded stress cases for existing functions.
+
+Write invocation cases and input fixtures and exercise them against the
+reference. Keep inputs and workloads bounded and the complete
+suite ready for release when this assignment ends. The system captures expected
+results and performs comparisons.

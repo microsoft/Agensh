@@ -1,0 +1,18 @@
+# The root build context is used by core/agent/Dockerfile and by the benchmark worker
+# image built on it (tasks/deepswe/docker/Dockerfile).
+# Include their source inputs; local credentials, results and media stay outside. Files only: a pattern that
+# names a directory (`!core/`) would take in everything below it, whatever the lines after it say.
+**
+!core/agent/Dockerfile
+!core/agent/Dockerfile.base
+!core/agent/*.py
+!core/agent/*.sh
+!core/agent/copilot/*.sh
+!core/agent/pi/*.py
+!core/agent/codex/*.py
+!core/agent/claude/*.py
+!core/agent/config/*.json
+!core/agent/config/*.tmpl
+!core/agent/mcp/*.cjs
+!core/common/run_control.py
+!tasks/deepswe/docker/*.sh

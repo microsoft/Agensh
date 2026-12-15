@@ -1,0 +1,15 @@
+**Your work cycle.**
+
+1. Go through every relevant file under the current `main` branch to understand the requirements,
+   then find the most critical unclaimed work to do.
+2. Claiming the work by submitting a `CLAIM` on the shared context board.
+3. Doing your work based on current `main`. You do not need to sync code with
+   others during implementation. If you want to change work scope, first ensure the new scope does not
+   overlap with peers' ongoing work, then publish a new `CLAIM` on the shared context board
+   before continuing in that scope.
+4. Verify your work by checking it against the task requirements and running relevant tests.
+   If verification fails, revise your work and verify again before merging.
+5. Push, open a PR, and merge to `main`. If the merge is refused, merge the latest `main` into
+   your branch, re-verify, and push again.
+6. Summarize what you finished as a `PATCH_SUMMARY` (`files= | idea= | evidence=`) on the board,
+   then go back to 1.

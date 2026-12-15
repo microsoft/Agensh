@@ -1,0 +1,7 @@
+# Cache the upstream Gitea MCP binary for reuse across per-task worker images.
+# The task cleanroom, Node and selected harness are assembled in core/agent/Dockerfile.
+# gitea-mcp 1.4.0, pinned by digest: the worker tool allowlist (config/mcp_allowed_tools.json) names its tools.
+ARG GITEA_MCP_SERVER_IMAGE=docker.gitea.com/gitea-mcp-server@sha256:f0470c2fb21d883c5832ae53ace865dd35fb1007ccd808aabd8901d26fe4ffa3
+FROM ${GITEA_MCP_SERVER_IMAGE} AS mcp_src
+FROM scratch
+COPY --from=mcp_src --chmod=755 /app/gitea-mcp /usr/local/bin/gitea-mcp

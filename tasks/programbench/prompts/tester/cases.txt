@@ -1,0 +1,17 @@
+Write cases at `tests/cases/<area>/<name>.sh`; keep input fixtures beside them
+or in a nested `input/` directory. A case prepares its inputs and runs the target
+as `"$CANDIDATE"`, with arguments and stdin. For example:
+
+```sh
+#!/bin/sh
+exec "$CANDIDATE" < "$SUITE_ROOT/tests/cases/example/input/sample.data"
+```
+
+The system sets `SUITE_ROOT` to your suite's root and `CANDIDATE` to
+the target executable.
+
+Keep cases small and bounded. The system supplies the runner, captures stdout,
+stderr, exit status and produced files from the reference, and compares the
+implementation automatically. The reference executable is run on the complete
+suite twice, to check that its results repeat: each pass must finish within 80
+seconds and each case within 10 seconds, using 4 CPUs and 8 GiB of shared memory.

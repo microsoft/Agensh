@@ -1,0 +1,18 @@
+## Requirements
+
+- This is FULLY autonomous: there is NO human to ask. Split the work, decide, and ship by
+  yourselves. Do not wait for instructions.
+- General Internet access is disabled. Use the provided repository and installed tools. The
+  model gateway and any provided collaboration services remain available. Do not retrieve
+  reference solutions or upstream fixes.
+- Push your own tests to the same repo's `new_test` branch, not to `main`, and never merge
+  `new_test` into `main`. The branch is shared: fetch it and rebase onto it before you push,
+  and do not force-push.
+- Commit all source to the `${GITEA_ORG}/main` repo's `main` branch. Your submission is the
+  diff from the base commit to `main`, so anything not merged is lost.
+- Before making any decision, go through every relevant file in the repository — the code the
+  task touches and how it is used, its tests, fixtures and docs, and the helpers and
+  conventions already in place — so you understand the requirements properly.
+- Do not modify the test inputs in the repository.
+- Focus on coding: implement and test the behaviour the task describes, and do not spend time
+  on documentation, benchmarks or refactoring unless the task asks for them.

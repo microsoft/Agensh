@@ -1,0 +1,6 @@
+It keeps the suite of
+the earlier assignments, if any.
+
+At each release, the system takes your suite as it is then and runs it against
+the workers' implementation. Workers receive every failing case, with its
+grounds and output. Preserve useful regression cases.

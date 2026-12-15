@@ -1,0 +1,1 @@
+@all **${MINUTES} minutes left.** Merge anything that is ready right now, then stop. Confirm root `./compile.sh && ./executable` still works on the default branch and post the final state.

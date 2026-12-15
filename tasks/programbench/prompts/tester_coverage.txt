@@ -1,0 +1,14 @@
+# This assignment: establish reference coverage
+
+Probe the reference program at `/opt/pbench/executable`.
+
+Establish broad coverage of commands, options, formats,
+normal and unusual output modes, and errors. Write representative invocations,
+including empty/minimal inputs, boundaries, malformed
+data, and option ordering/interactions. Vary command shapes rather than using
+one fixed prefix. Add corner and bounded stress cases for existing functions.
+
+Write invocation cases and input fixtures and exercise them against the
+reference. Keep inputs and workloads bounded and the complete
+suite ready for release when this assignment ends. The system captures expected
+results and performs comparisons.

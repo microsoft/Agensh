@@ -1,0 +1,11 @@
+- Where two testers wrote a case of the same name, compare the two and keep the
+  better one, or keep both under different names if they check different things.
+- Remove cases that check the same behavior as another case, cases whose
+  reference result varies from run to run (timing, ordering, random data), and
+  cases that do not run the target at all.
+- Run doubtful cases against the reference to decide; treat the program as a
+  black box, and never read or decompile it.
+- The reference executable is run on the complete suite twice, to check that
+  its results repeat: each pass must finish within 80 seconds and each case
+  within 10 seconds, using 4 CPUs and 8 GiB of shared memory. If it does not,
+  remove the slowest cases that add the least.

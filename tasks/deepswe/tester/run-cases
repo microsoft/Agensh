@@ -1,0 +1,7 @@
+#!/bin/sh
+# Run test cases against a repository (default /app), as the system scores them (tasks/deepswe/tester/run_cases.py).
+# In a released suite, beside the runner, it runs that suite's cases on the repository you are in (--repo
+# names another): from your repository root, bash <suite>/run-cases
+here="$(dirname "$0")"
+[ ! -f "$here/run_cases.py" ] || exec python3 "$here/run_cases.py" --suite "$here" --repo "$PWD" "$@"
+exec python3 /opt/testing/run_cases.py "$@"

@@ -1,0 +1,6 @@
+ProgramBench task: ${TASK}
+
+You are given a reference program as a compiled binary at `/opt/pbench/executable`
+(you can RUN it to observe behavior, but you CANNOT read its bytes) plus its
+documentation in this repo. Rebuild a complete codebase that reproduces the
+program's behavior.

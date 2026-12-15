@@ -1,0 +1,17 @@
+Write cases at `cases/<area>/<name>/`: a `case.json` with the command that runs
+the case from the repository root and its grounds (the task sentence it checks,
+or the existing behavior it keeps), and the test files it needs under `files/`,
+at their paths in the repository. For example, with
+`files/tests/test_widths.py`:
+
+```json
+{"command": "python -m pytest -q tests/test_widths.py", "grounds": "..."}
+```
+
+The system puts a case's files in place, runs its command, and removes them
+again; they must not replace a file the repository has. A case passes when its
+command exits 0. `run-cases [-v] [<area>/<name>...]` runs your cases against `/app` as the system does.
+
+Keep cases small and bounded. Ensure each case finishes within
+${CASE_SECONDS} seconds and the complete suite within ${SUITE_SECONDS} seconds
+using ${CPUS} CPUs and no network.

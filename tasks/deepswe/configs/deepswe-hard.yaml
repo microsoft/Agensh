@@ -1,0 +1,15 @@
+# Ten-task DeepSWE-Hard benchmark selection with pinned Harbor dataset ref.
+datasets:
+  - name: datacurve/deep-swe-1-1
+    ref: sha256:5affcd534fd90ac85d202d4c63f8b35ddc942140afdd5d60014a21365440a2f5
+    task_names:
+      - datacurve/koota-pair-relation-tracking
+      - datacurve/katex-multicolumn-array-spans
+      - datacurve/quill-shared-toolbar-focus
+      - datacurve/expr-try-catch-errors
+      - datacurve/mashumaro-flattened-dataclass-fields
+      - datacurve/oxvg-structural-selector-preservation
+      - datacurve/kombu-virtual-queue-dead-lettering
+      - datacurve/dateutil-rfc5545-timezone-interop
+      - datacurve/termenv-preserve-ansi-resets
+      - datacurve/happy-dom-deterministic-intersectionobserver

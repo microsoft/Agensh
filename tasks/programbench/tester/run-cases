@@ -1,0 +1,8 @@
+#!/bin/sh
+# Rerun a released suite on your build, as the system runs it: from your built repository root,
+#   bash <suite>/run-cases
+# It compares ./executable (CANDIDATE) with what the reference program did, JOBS cases at a time (8).
+here="$(cd "$(dirname "$0")" && pwd)"
+CANDIDATE="${CANDIDATE:-$PWD/executable}"
+[ -x "$CANDIDATE" ] || { echo "run-cases: $CANDIDATE is not an executable: build it first (./compile.sh)" >&2; exit 2; }
+SUITE_ROOT="$here" CANDIDATE="$CANDIDATE" JOBS="${JOBS:-8}" exec sh "$here/tests/run.sh" "$@"

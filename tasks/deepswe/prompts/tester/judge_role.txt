@@ -1,0 +1,3 @@
+The workers are implementing the task below. Several independent testers have
+just written task-derived tests for their implementation, each starting from
+the same earlier suite.
