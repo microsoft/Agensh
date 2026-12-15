@@ -1,0 +1,3 @@
+The testers write cases from the task and send a review of every failing case,
+unreviewed: each case is its tester's reading of the task, and its grounds say what that
+reading rests on.

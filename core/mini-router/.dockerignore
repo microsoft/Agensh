@@ -1,0 +1,4 @@
+# Build from source and the lockfile; dependencies and dist are recreated in Docker.
+node_modules
+dist
+*.log

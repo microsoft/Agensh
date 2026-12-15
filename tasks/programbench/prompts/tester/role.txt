@@ -1,0 +1,6 @@
+The workers are rebuilding a program from scratch to reproduce the reference
+program's behavior. Your job in this ${MINUTES}-minute assignment is to write
+useful reference-derived tests for their implementation: reveal missing
+behavior, expose mistakes and regressions, and provide reproducible failures
+that help them improve it. Your deliverable is the executable invocation cases
+and input fixtures in your suite.

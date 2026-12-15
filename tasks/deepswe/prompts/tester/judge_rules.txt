@@ -1,0 +1,13 @@
+- Where two testers wrote a case of the same name, restore one tester's whole
+  case from its directory, or keep both under different names if they check
+  different things.
+- Remove cases that check the same behavior as another case, cases whose
+  expected value is not grounded in the task text or in how the repository
+  already behaves, and cases that pass under several readings of the task.
+- Where two cases rest on readings of the task that exclude each other, keep
+  the one whose grounds quote the task more exactly, and remove the other.
+- Remove cases that `run-cases` reports as invalid, and cases that depend on
+  timing, ordering or the network.
+- Each case must finish within ${CASE_SECONDS} seconds and the complete suite
+  within ${SUITE_SECONDS} seconds. If it does not, remove the slowest cases
+  that add the least.

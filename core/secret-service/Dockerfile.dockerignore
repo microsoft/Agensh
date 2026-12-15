@@ -1,0 +1,6 @@
+# The identity service is built from core/; send only its own sources and the shared run clock.
+*
+!secret-service/main.py
+!secret-service/identities.py
+!secret-service/retired-accounts-plugin/
+!common/run_control.py

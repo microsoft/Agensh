@@ -1,0 +1,8 @@
+## Reference observations
+
+Run `/opt/pbench/executable` with varied inputs, options, and `--help`, guided
+by the supplied docs and assets in `/workspace`.
+Treat the programs as black boxes; never read or decompile them or obtain original source.
+Use these observations to choose useful invocations. Seed generated
+inputs, avoid timing/order/network dependencies, and keep all input fixtures in
+the suite.

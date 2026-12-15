@@ -1,0 +1,11 @@
+Where two testers wrote a case of the same name, it holds the later
+tester's files, mixed with the other's where their file names differ.
+
+A case is a directory `cases/<area>/<name>/`: a `case.json` with the command
+that runs the case from the repository root and its grounds (the task sentence
+it checks, or the existing behavior it keeps), and the test files it needs under
+`files/`, at their paths in the repository. The system puts a case's files in
+place, runs its command, and removes them again; a case passes when its command
+exits 0. `run-cases [-v] [<area>/<name>...]` runs the cases of `${SUITE}` against
+`/app`, the repository at the base commit. The workers' implementation is not
+available to you.

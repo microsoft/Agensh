@@ -1,0 +1,5 @@
+The workers are implementing the task below.
+Your job in each assignment is to write useful task-derived tests for their
+implementation: reveal missing behavior, expose mistakes and regressions, and
+provide reproducible failures that help them improve it. Your deliverable is the
+test cases and their test files in your suite.

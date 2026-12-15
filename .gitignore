@@ -1,0 +1,53 @@
+# Local credentials and experiment configuration.
+.env
+.env.*
+*.env
+*.env.*
+*.pem
+*.key
+
+# Private agent state and experiment data.
+.claude/
+.claude-team-data*/
+
+# Generated results, rendered Compose stacks (out/compose/) and logs.
+/out/
+/logs/
+/artifacts/
+/.artifacts/
+*.log
+# The prompt reference core/tools/export_prompts.py writes; the repository does not keep it.
+/docs/prompts.md
+# Stacks that earlier revisions rendered next to their Compose sources.
+/core/docker/_gen_prod.*.yml
+/core/docker/_gen-prod.*.yml
+/docker/_gen_prod.*.yml
+/docker/_gen-prod.*.yml
+*.bak
+*.bak.*
+
+# Python and Node build/dependency caches.
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+core/mini-router/dist/
+
+# Editor and operating-system state.
+.DS_Store
+.idea/
+.vscode/
+.history/
+*~
+*.swp
+*.swo
+
+# A ProgramBench checkout inside this one (REPRODUCE.md, 3.1) is not part of it.
+/ProgramBench/
+/programbench/
+
+# DeepSWE run directories and local run configurations (model env files match .env.* above).
+.deepswe/
+tasks/*/configs/*.local.json
+tasks/*/configs/*.local.yaml

@@ -1,0 +1,129 @@
+# Skill validation, the router build, script syntax and the render-diff report. The render
+# check reports differences in the job summary without failing,
+# because intended prompt or Compose changes are reviewed in the PR.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - name: Validate the tasks' skill packs
+        run: |
+          python -m skills check --skill-config tasks/programbench/skill_pack.py
+          python -m skills check --skill-config tasks/deepswe/skill_pack.py
+          python -m skills check --skill-config tasks/software_project_example/skill_pack.py
+
+  router:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: core/mini-router/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: core/mini-router
+      # tsc type-checks and emits dist/.
+      - run: npm run build
+        working-directory: core/mini-router
+
+  # Preserve the existing router check name while covering the supported range.
+  router-compat:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ["20.10.0", "lts/*"]
+    defaults:
+      run:
+        working-directory: core/mini-router
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: core/mini-router/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+
+  # The oldest supported Python: everything must compile on it.
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+      - name: Shell syntax
+        run: |
+          git ls-files '*.sh' | xargs -r -n1 bash -n
+          # Scripts without the extension (the testers' run-cases), by their interpreter line.
+          git ls-files -z | while IFS= read -r -d '' file; do
+            [ -f "$file" ] || continue
+            case "$(head -c 64 "$file" | head -n1 | tr -d '\0')" in
+              '#!'*bash*) bash -n "$file" ;;
+              '#!/bin/sh'*|'#!/usr/bin/env sh'*) sh -n "$file" ;;
+            esac || exit 1
+          done
+      - name: Python syntax
+        run: git ls-files '*.py' | xargs -r python -m py_compile
+
+  # Worker-side code runs on the task image's own Python, not the host's: 3.10 in ProgramBench's
+  # cleanroom images. It must compile there.
+  worker-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.10"
+      - name: Worker-side Python syntax
+        run: |
+          git ls-files 'core/agent/*.py' 'core/common/*.py' \
+            'tasks/programbench/tester/*.py' 'tasks/deepswe/tester/*.py' \
+            | xargs -r python -m py_compile
+
+  render:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get install -y --no-install-recommends gettext-base
+      - name: Render check
+        run: |
+          status=0
+          bash core/scripts/render_check.sh "origin/${{ github.base_ref }}" || status=$?
+          {
+            if [ "$status" = 0 ]; then
+              echo "No rendered differences from \`${{ github.base_ref }}\`."
+            elif [ "$status" = 3 ]; then
+              echo "Rendered outputs differ from \`${{ github.base_ref }}\`; list intended differences in the PR."
+              echo
+              echo '```diff'
+              head -c 60000 out/render-check/render.diff
+              echo '```'
+            else
+              echo "Rendering failed (exit status $status); see the job log."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Status 3 means rendered differences; anything else non-zero is a failure.
+          if [ "$status" = 3 ]; then
+            echo "::warning::rendered outputs differ from ${{ github.base_ref }}"
+          elif [ "$status" != 0 ]; then
+            exit "$status"
+          fi

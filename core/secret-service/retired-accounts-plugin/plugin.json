@@ -1,0 +1,8 @@
+{
+  "id": "agensh-retired-accounts",
+  "name": "Agensh retired accounts",
+  "description": "Reject messages to deactivated worker accounts.",
+  "version": "0.1.5",
+  "min_server_version": "10.6.0",
+  "server": {"executables": {"linux-amd64": "server/plugin-linux-amd64", "linux-arm64": "server/plugin-linux-arm64"}}
+}

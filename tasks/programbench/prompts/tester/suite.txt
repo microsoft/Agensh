@@ -1,0 +1,7 @@
+It keeps the suite of
+the earlier assignments, if any: preserve useful regression invocations and add
+what it does not cover yet.
+
+When this assignment ends, the system takes the suite as it is then, captures
+reference results, and compares the workers' implementation with them. Workers
+receive cases, fixtures, and results.

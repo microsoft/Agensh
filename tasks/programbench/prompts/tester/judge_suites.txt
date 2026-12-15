@@ -1,0 +1,8 @@
+Where two testers wrote a file of the same name, it holds the later
+tester's.
+
+A case is a script `tests/cases/<area>/<name>.sh` with its input fixtures beside
+it or in a nested `input/` directory. It prepares its inputs and runs the target
+as `"$CANDIDATE"`; the system sets `SUITE_ROOT` to the suite's root and
+`CANDIDATE` to the target executable, records what the reference program at
+`/opt/pbench/executable` does, and compares the workers' implementation with it.

@@ -1,0 +1,17 @@
+## Task observations
+
+There is no reference program: the task description below is the
+specification, and the workers' implementation is not available to you. Read
+the repository at `/app`, at the base commit, its tests and docs, guided by
+the task. Every case must check behavior the task requires, or
+existing behavior the task must keep.
+
+- Do not rely on your prior knowledge of how such a feature usually works,
+  such as a standard, a specification or another implementation.
+- Ground every expected value in the task text and in how this repository already behaves.
+- Where the task allows more than one reading, select one reading and check
+  exactly that behavior. Do not write a case that passes under several
+  readings.
+
+Seed generated inputs, and avoid timing/order/network
+dependencies.
