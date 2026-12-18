@@ -300,6 +300,16 @@ def _run_git(*args: str, cwd: Path | str | None = None, capture: bool = False) -
     return result.stdout.strip() if capture else None
 
 
+def _changed_paths(*args: str, cwd: Path | str) -> list[str]:
+    """The paths `git diff --name-only` lists, each whole: NUL-separated, so a space does not end a name and git
+    does not quote one that holds other than ASCII."""
+    try:
+        result = subprocess.run(['git', 'diff', '--name-only', '-z', *args], cwd=cwd, capture_output=True, check=True)
+    except subprocess.CalledProcessError as error:
+        raise SkillError(f'git diff --name-only {" ".join(args)} failed with exit status {error.returncode}') from None
+    return [os.fsdecode(name) for name in result.stdout.split(b'\0') if name]
+
+
 def _upstream_credentials(repo: str) -> tuple[str, ...]:
     _, github_repo = git_url(repo)
     return GH_CREDENTIAL if github_repo and shutil.which('gh') else ()
@@ -642,7 +652,7 @@ def sync_upstream(cfg: SkillConfig, ctx: dict[str, Any]) -> dict[str, Any]:
             cwd=checkout, capture_output=True, text=True,
         )
         if merged.returncode != 0:
-            files = (_run_git('diff', '--name-only', '--diff-filter=U', cwd=checkout, capture=True) or '').split()
+            files = _changed_paths('--diff-filter=U', cwd=checkout)
             subprocess.run(['git', 'merge', '--abort'], cwd=checkout)
             issue_num = None
             known = [h for h in record['history'] if h.get('upstream_sha') == upstream_sha and h.get('issue')]
@@ -724,7 +734,7 @@ def export_delivery(cfg: SkillConfig, ctx: dict[str, Any]) -> dict[str, Any]:
     commits, stat = _diff_summary(checkout, team_base, synced_sha)
     sensitive: list[str] = []
     if commits is not None and protected:
-        changed = (_run_git('diff', '--name-only', f'{synced_sha or team_base}..HEAD', cwd=checkout, capture=True) or '').split()
+        changed = _changed_paths(f'{synced_sha or team_base}..HEAD', cwd=checkout)
         sensitive = [p for p in changed if matches_any(p, protected)]
 
     run_id = prepare_meta['run_id']
