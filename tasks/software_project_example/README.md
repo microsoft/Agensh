@@ -67,3 +67,38 @@ besides the lifecycle steps:
   `acceptance_timeout` seconds; a SIGTERM closes the final-evaluation route.
 - A planning round (one worker plans before the others start) would need the
   runner to hold the other workers' wakes; the pack has none.
+
+## Optional shared glossary
+
+[`glossary_brief.py`](glossary_brief.py) builds on the pack to give every
+worker the same project terms. Name it as the skill config and set its
+`glossary` parameter to a TOML file with one `[[term]]` table per concept:
+a `name`, a `definition`, and optionally `replaces`, the other words for the
+same concept ([`example-glossary.toml`](example-glossary.toml)). A relative
+path is taken from the repository root. It needs only Python's standard
+library.
+
+```bash
+config=tasks/software_project_example/glossary_brief.py
+params=glossary=tasks/software_project_example/example-glossary.toml
+
+python3 -m skills check --skill-config "$config" --params "$params"
+python3 -m skills export-prompts --skill-config "$config" --params "$params" \
+  --out-dir "$(mktemp -d)"
+```
+
+The exported `briefs.md` gains a `## Shared glossary` section that lists each
+term with its definition and the words it replaces, and asks workers to post
+a `SUGGESTION` on the board for a term that is missing. Agensh renders the
+brief once before the workers start, so every worker reads the same section.
+Without the parameter the brief is the pack's own.
+
+Each term stands for one concept. `check` and `export-prompts` refuse a
+glossary in which a name appears twice, a replaced word is another entry's
+name, or two entries replace the same word. They also refuse an empty name or
+definition, a key other than the three above, and text holding a variable
+that a worker's start fills in (`${MCP_BOARD}` or `$AGENT_NAME`, say), which
+would otherwise be rewritten in every worker's copy.
+
+Its tests run with
+`python3 -m unittest tasks.software_project_example.tests.test_glossary_brief`.

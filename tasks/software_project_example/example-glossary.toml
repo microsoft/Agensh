@@ -1,0 +1,17 @@
+# An example glossary for glossary_brief.py: one [[term]] table per concept.
+# `replaces` lists other words for the same concept and may be left out.
+
+[[term]]
+name = "Returned units"
+definition = "The quantity in returns.received_units for returns whose status is received."
+replaces = ["returned items", "refunds"]
+
+[[term]]
+name = "Received return"
+definition = "A return whose status is received."
+replaces = ["completed return"]
+
+[[term]]
+name = "In-transit return"
+definition = "A return the customer has shipped and the warehouse has not yet received. It does not count toward returned units."
+replaces = ["pending return"]
