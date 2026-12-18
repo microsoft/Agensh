@@ -133,6 +133,16 @@ class Refusals(GlossaryFile):
         self.refused('[[term]]\nname = "Returned units"\ndefinition = "Units\\u0000 back."\n',
                      "'Returned units' definition contains a control character")
 
+    def test_control_character_that_counts_as_whitespace(self) -> None:
+        for escape in ('\\u000B', '\\u001F', '\\u0085'):
+            with self.subTest(escape=escape):
+                self.refused(f'[[term]]\nname = "Returned units"\ndefinition = "Units{escape}received."\n',
+                             "'Returned units' definition contains a control character")
+
+    def test_definition_on_several_lines_is_one_line(self) -> None:
+        terms = self.load('[[term]]\nname = "Returned units"\ndefinition = """\nUnits\n\treceived  back.\n"""\n')
+        self.assertEqual(terms[0].definition, 'Units received back.')
+
     def test_double_quote_in_a_replaced_word(self) -> None:
         self.refused(ONE_TERM + "replaces = ['the \"refund\"']\n", "'Returned units' replaces", 'double quote')
 

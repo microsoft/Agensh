@@ -45,9 +45,9 @@ def _text(value: object, what: str) -> str:
     """One line of glossary text: a non-empty string that a worker's start would leave as written."""
     if not isinstance(value, str) or not value.strip():
         raise SkillError(f'glossary: {what} must be a non-empty string')
-    text = ' '.join(value.split())
-    if not text.isprintable():
+    if any(not char.isprintable() and char not in '\t\n\r' for char in value):
         raise SkillError(f'glossary: {what} contains a control character')
+    text = ' '.join(value.split())
     variable = ROLE_VARIABLE_RE.search(text)
     if variable:
         raise SkillError(f'glossary: {what} contains {variable.group()}, which a worker\'s start replaces')
