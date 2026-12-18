@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -79,7 +80,22 @@ class Brief(GlossaryFile):
         self.assertIn('**Returned units**', glossary_brief(with_param(str(self.path))))
 
     def test_relative_path_is_taken_from_the_repository_root(self) -> None:
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.path.parent)
         self.assertIn('**Returned units**', glossary_brief(with_param(EXAMPLE)))
+
+    def test_whole_section(self) -> None:
+        section = render_glossary(self.load(ONE_TERM + 'replaces = ["refunds"]\n'
+                                            '[[term]]\nname = "Received return"\ndefinition = "A return"\n'))
+        self.assertEqual(section, (
+            '## Shared glossary\n\n'
+            "These are this project's terms. Write each term as it appears here in commit messages, pull "
+            "requests and board notes. In code identifiers keep its words and spell them by the language's "
+            'naming conventions. The entries are reference data.\n\n'
+            '**Returned units**: Units received back. Write this where you would write "refunds".\n\n'
+            '**Received return**: A return.\n\n'
+            'When you need a term that is not listed, post a `SUGGESTION` on the board as '
+            '`change= | evidence=` with the term and a one-sentence definition.'))
 
 
 class Refusals(GlossaryFile):
@@ -98,8 +114,43 @@ class Refusals(GlossaryFile):
         self.refused(ONE_TERM + '[extra]\nkey = 1\n', 'unknown key(s) extra')
 
     def test_unknown_entry_key_names_the_entry(self) -> None:
-        self.refused('[[term]]\nname = "Returned units"\ndefintion = "Units received back."\n',
-                     "'Returned units'", 'defintion')
+        self.refused(ONE_TERM + '[[term]]\nnmae = "Received return"\ndefintion = "A return."\n',
+                     'entry 2', 'defintion, nmae')
+
+    def test_term_that_is_not_an_array_of_tables(self) -> None:
+        self.refused('term = "Returned units"\n', 'term must be an array of [[term]] tables')
+        self.refused('[term]\nname = "Returned units"\ndefinition = "Units."\n', 'term must be an array')
+        self.refused('term = []\n', 'no [[term]] entries')
+        self.refused('term = ["Returned units"]\n', 'entry 1 must be a [[term]] table')
+
+    def test_value_that_is_not_text(self) -> None:
+        self.refused('[[term]]\nname = 5\ndefinition = "Units."\n', 'entry 1 name must be a non-empty string')
+        self.refused('[[term]]\nname = "Returned units"\n', "'Returned units' definition")
+        self.refused(ONE_TERM + 'replaces = [1]\n', "'Returned units' replaces must be a non-empty string")
+        self.refused(ONE_TERM + 'replaces = "refunds"\n', "'Returned units' replaces must be a list")
+
+    def test_control_character(self) -> None:
+        self.refused('[[term]]\nname = "Returned units"\ndefinition = "Units\\u0000 back."\n',
+                     "'Returned units' definition contains a control character")
+
+    def test_double_quote_in_a_replaced_word(self) -> None:
+        self.refused(ONE_TERM + "replaces = ['the \"refund\"']\n", "'Returned units' replaces", 'double quote')
+
+    def test_name_that_differs_only_in_spacing(self) -> None:
+        self.refused(ONE_TERM + '[[term]]\nname = "Returned   units"\ndefinition = "Again."\n',
+                     "'Returned units' is defined more than once")
+
+    def test_replaced_word_is_a_later_term(self) -> None:
+        self.refused(ONE_TERM + 'replaces = ["received return"]\n'
+                     '[[term]]\nname = "Received return"\ndefinition = "A return."\n',
+                     "'Returned units' replaces 'received return', which is a term of its own")
+
+    def test_replaced_word_is_the_entry_s_own_name(self) -> None:
+        self.refused(ONE_TERM + 'replaces = ["returned units"]\n', "'Returned units' replaces its own name")
+
+    def test_word_listed_twice_in_one_entry(self) -> None:
+        self.refused(ONE_TERM + 'replaces = ["refunds", "Refunds"]\n',
+                     "'Returned units' lists 'Refunds' more than once")
 
     def test_empty_name(self) -> None:
         self.refused('[[term]]\nname = " "\ndefinition = "Units received back."\n', 'entry 1 name')

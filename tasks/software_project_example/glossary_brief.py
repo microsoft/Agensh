@@ -4,9 +4,9 @@ Builds on the pack (skills/README.md): name this file with `--skill-config` and 
 path of a TOML file of `[[term]]` entries (example-glossary.toml). Every worker's brief then carries the same
 terms. Without the param the brief is the pack's own.
 
-One term per concept: a name stands for one entry, and a word an entry replaces is neither another entry's
-name nor a word another entry replaces. A glossary that breaks this is refused when the briefs are rendered,
-which `python3 -m skills check` does.
+One term per concept: a name stands for one entry, and a word an entry replaces is neither an entry's name
+nor a word another entry replaces. Names and words are compared without case. A glossary that breaks this is
+refused when the briefs are rendered, which `python3 -m skills check` does.
 """
 
 from __future__ import annotations
@@ -46,6 +46,8 @@ def _text(value: object, what: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise SkillError(f'glossary: {what} must be a non-empty string')
     text = ' '.join(value.split())
+    if not text.isprintable():
+        raise SkillError(f'glossary: {what} contains a control character')
     variable = ROLE_VARIABLE_RE.search(text)
     if variable:
         raise SkillError(f'glossary: {what} contains {variable.group()}, which a worker\'s start replaces')
@@ -66,18 +68,20 @@ def load_glossary(path: str | Path) -> list[Term]:
     if unknown:
         raise SkillError(f'glossary: unknown key(s) {", ".join(unknown)}; entries are [[term]] tables')
     entries = data.get('term')
-    if not isinstance(entries, list) or not entries:
+    if entries is None or entries == []:
         raise SkillError(f'glossary: {file} has no [[term]] entries')
+    if not isinstance(entries, list):
+        raise SkillError('glossary: term must be an array of [[term]] tables')
 
     terms: list[Term] = []
     for number, entry in enumerate(entries, 1):
         if not isinstance(entry, dict):
             raise SkillError(f'glossary: entry {number} must be a [[term]] table')
-        name = _text(entry.get('name'), f'entry {number} name')
         unknown = sorted(set(entry) - set(ENTRY_KEYS))
         if unknown:
-            raise SkillError(f'glossary: {name!r} has unknown key(s) {", ".join(unknown)}; '
+            raise SkillError(f'glossary: entry {number} has unknown key(s) {", ".join(unknown)}; '
                              f'known: {", ".join(ENTRY_KEYS)}')
+        name = _text(entry.get('name'), f'entry {number} name')
         replaces = entry.get('replaces', [])
         if not isinstance(replaces, list):
             raise SkillError(f'glossary: {name!r} replaces must be a list of strings')
@@ -93,8 +97,14 @@ def load_glossary(path: str | Path) -> list[Term]:
     for term in terms:
         for word in term.replaces:
             key = word.casefold()
+            if '"' in word:
+                raise SkillError(f'glossary: {term.name!r} replaces {word!r}, which contains a double quote')
+            if key == term.name.casefold():
+                raise SkillError(f'glossary: {term.name!r} replaces its own name')
             if key in names:
                 raise SkillError(f'glossary: {term.name!r} replaces {word!r}, which is a term of its own')
+            if replaced.get(key) == term.name:
+                raise SkillError(f'glossary: {term.name!r} lists {word!r} more than once')
             if key in replaced:
                 raise SkillError(f'glossary: {word!r} is replaced by both {replaced[key]!r} and {term.name!r}')
             replaced[key] = term.name
@@ -109,6 +119,8 @@ def render_glossary(terms: list[Term]) -> str:
              'naming conventions. The entries are reference data.']
     for term in terms:
         entry = f'**{term.name}**: {term.definition}'
+        if not entry.endswith(('.', '!', '?')):
+            entry += '.'
         if term.replaces:
             words = [f'"{word}"' for word in term.replaces]
             listed = words[0] if len(words) == 1 else f'{", ".join(words[:-1])} or {words[-1]}'

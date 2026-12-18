@@ -94,11 +94,14 @@ brief once before the workers start, so every worker reads the same section.
 Without the parameter the brief is the pack's own.
 
 Each term stands for one concept. `check` and `export-prompts` refuse a
-glossary in which a name appears twice, a replaced word is another entry's
-name, or two entries replace the same word. They also refuse an empty name or
-definition, a key other than the three above, and text holding a variable
-that a worker's start fills in (`${MCP_BOARD}` or `$AGENT_NAME`, say), which
-would otherwise be rewritten in every worker's copy.
+glossary in which a name appears twice, a replaced word is an entry's name
+(its own included), or a word is replaced twice. Names and words are compared
+without case. They also refuse a file that cannot be read or has no
+`[[term]]` table, a key other than `term` and the three above, an empty or
+non-text name, definition or replaced word, a replaced word that holds a
+double quote, and a control character. Text holding a variable that a
+worker's start fills in (`${MCP_BOARD}` or `$AGENT_NAME`, say) is refused
+too: it would otherwise be rewritten in every worker's copy.
 
 Its tests run with
 `python3 -m unittest tasks.software_project_example.tests.test_glossary_brief`.
