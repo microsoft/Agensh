@@ -55,6 +55,9 @@ print(json.dumps(written))
 
 def port_free(port: int) -> bool:
     with socket.socket() as probe:
+        # A stack that has just stopped leaves closed connections on its port for about a minute; without this
+        # the bind fails on them, though nothing listens. A port with a listener is still refused.
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             probe.bind(("127.0.0.1", port))
         except OSError:
