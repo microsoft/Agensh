@@ -38,6 +38,17 @@ _PATCH_SUMMARY_SOLID_EVIDENCE_RE = re.compile(
     r"\b(pass(?:ed|es)?|verified|confirmed|no longer|now returns|now produces)\b",
     re.IGNORECASE,
 )
+# A negation just before pass/verified/confirmed ("did not pass", "can't be verified") reverses it,
+# as does a zero count before a pass ("0 passed", "no tests passed"). Such a patch is still admitted,
+# but not marked verified.
+_PATCH_SUMMARY_NEGATED_BEFORE_RE = re.compile(
+    r"(?:\b(?:not|never|cannot|fail(?:s|ed)?\s+to)|n['’]t)(?:\s+[\w-]+)?\s+$",
+    re.IGNORECASE,
+)
+_PATCH_SUMMARY_ZERO_BEFORE_RE = re.compile(
+    r"(?<![\w.])(?:0|zero|no|none|nothing)(?:\s+(?:tests?|cases?|checks?))?\s+$",
+    re.IGNORECASE,
+)
 
 
 def parse_patch_summary_field(content: str, field_name: str) -> Optional[str]:
@@ -189,7 +200,21 @@ class SharedLessons:
             return False
         if any(w in low for w in _PATCH_SUMMARY_WEAK_EVIDENCE):
             return False
-        return bool(_PATCH_SUMMARY_SOLID_EVIDENCE_RE.search(evidence))
+        return any(
+            not self._is_negated_evidence_match(evidence, m)
+            for m in _PATCH_SUMMARY_SOLID_EVIDENCE_RE.finditer(evidence)
+        )
+
+
+    @staticmethod
+    def _is_negated_evidence_match(evidence: str, m: re.Match[str]) -> bool:
+        word = m.group(1).lower()
+        if word.startswith(("no ", "now ")):
+            return False
+        before = evidence[: m.start()]
+        if _PATCH_SUMMARY_NEGATED_BEFORE_RE.search(before):
+            return True
+        return word.startswith("pass") and bool(_PATCH_SUMMARY_ZERO_BEFORE_RE.search(before))
 
 
     @staticmethod
