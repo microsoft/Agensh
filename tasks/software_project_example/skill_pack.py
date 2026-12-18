@@ -302,12 +302,17 @@ def _run_git(*args: str, cwd: Path | str | None = None, capture: bool = False) -
 
 def _changed_paths(*args: str, cwd: Path | str) -> list[str]:
     """The paths `git diff --name-only` lists, each whole. With -z a space does not end a name and git does not
-    quote a non-ASCII one. A name that is not UTF-8 keeps its other bytes as \\xNN escapes."""
+    quote a non-ASCII one. A byte that is not UTF-8 becomes a surrogate escape, so two names never become one."""
     try:
         result = subprocess.run(['git', 'diff', '--name-only', '-z', *args], cwd=cwd, capture_output=True, check=True)
     except subprocess.CalledProcessError as error:
         raise SkillError(f'git diff --name-only {" ".join(args)} failed with exit status {error.returncode}') from None
-    return [name.decode('utf-8', 'backslashreplace') for name in result.stdout.split(b'\0') if name]
+    return [name.decode('utf-8', 'surrogateescape') for name in result.stdout.split(b'\0') if name]
+
+
+def _shown(path: str) -> str:
+    """A path for text that is written as UTF-8: a surrogate escape, which UTF-8 refuses, is spelled out."""
+    return path.encode('utf-8', 'backslashreplace').decode('utf-8')
 
 
 def _upstream_credentials(repo: str) -> tuple[str, ...]:
@@ -659,7 +664,7 @@ def sync_upstream(cfg: SkillConfig, ctx: dict[str, Any]) -> dict[str, Any]:
             if known:
                 issue_num = known[0]['issue']
             elif callable(gitea_api):
-                listing = '\n'.join(f'- `{f}`' for f in files) or '- (git reported no file names)'
+                listing = '\n'.join(f'- `{_shown(f)}`' for f in files) or '- (git reported no file names)'
                 body = (
                     f'`{base_branch}` on {upstream} moved to `{upstream_sha[:12]}`, and merging it '
                     f'into `main` conflicts in:\n\n{listing}\n\nThe upstream head is on the branch '
@@ -771,7 +776,7 @@ def export_delivery(cfg: SkillConfig, ctx: dict[str, Any]) -> dict[str, Any]:
         if github_repo and shutil.which('gh') and commits and not ctx.get('skip_pr'):
             sensitive_block = (
                 'This change touches protected paths — inspect these first:\n'
-                + '\n'.join(f'- `{p}`' for p in sensitive)
+                + '\n'.join(f'- `{_shown(p)}`' for p in sensitive)
                 if sensitive
                 else 'No protected paths were changed.'
             )

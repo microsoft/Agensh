@@ -16,7 +16,8 @@ import sys
 import tempfile
 import unittest
 
-from tasks.software_project_example.skill_pack import _changed_paths
+from skills.library.peer_review import matches_any
+from tasks.software_project_example.skill_pack import _changed_paths, _shown
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -122,17 +123,24 @@ class SyncConflict(GitFixture):
 
 
 class NameThatIsNotUtf8(GitFixture):
-    def test_name_is_returned_whole_and_can_be_written_as_utf8(self) -> None:
+    """Two files Git tells apart: one name holds the byte 0xff, the other the four characters \\xff."""
+
+    def test_names_stay_distinct_and_can_be_shown(self) -> None:
         repo = self.out / 'repo'
         self.run_command('git', 'init', '-q', '--initial-branch=main', str(repo))
         self.commit(repo, ['plain.md'], 'base')
         try:
-            (repo / os.fsdecode(b'bad\xff name.md')).touch()
+            (repo / os.fsdecode(b'bad\xff.md')).touch()
         except OSError:
             self.skipTest('this file system refuses a name that is not UTF-8')
+        (repo / 'bad\\xff.md').touch()
         self.run_command('git', '-C', str(repo), 'add', '.')
-        self.assertEqual(_changed_paths('--cached', cwd=repo), ['bad\\xff name.md'])
-        _changed_paths('--cached', cwd=repo)[0].encode('utf-8')
+        changed = _changed_paths('--cached', cwd=repo)
+        self.assertCountEqual(changed, ['bad\udcff.md', 'bad\\xff.md'])
+        self.assertEqual([path for path in changed if matches_any(path, ['bad\\xff.md'])], ['bad\\xff.md'])
+        self.assertEqual(json.loads(json.dumps(changed)), changed)
+        self.assertEqual(_shown('bad\udcff.md').encode('utf-8'), b'bad\\udcff.md')
+        self.assertEqual(_shown('docs/café.md'), 'docs/café.md')
 
 
 if __name__ == '__main__':
