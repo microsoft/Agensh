@@ -301,13 +301,13 @@ def _run_git(*args: str, cwd: Path | str | None = None, capture: bool = False) -
 
 
 def _changed_paths(*args: str, cwd: Path | str) -> list[str]:
-    """The paths `git diff --name-only` lists, each whole: NUL-separated, so a space does not end a name and git
-    does not quote one that holds other than ASCII."""
+    """The paths `git diff --name-only` lists, each whole. With -z a space does not end a name and git does not
+    quote a non-ASCII one. A name that is not UTF-8 keeps its other bytes as \\xNN escapes."""
     try:
         result = subprocess.run(['git', 'diff', '--name-only', '-z', *args], cwd=cwd, capture_output=True, check=True)
     except subprocess.CalledProcessError as error:
         raise SkillError(f'git diff --name-only {" ".join(args)} failed with exit status {error.returncode}') from None
-    return [os.fsdecode(name) for name in result.stdout.split(b'\0') if name]
+    return [name.decode('utf-8', 'backslashreplace') for name in result.stdout.split(b'\0') if name]
 
 
 def _upstream_credentials(repo: str) -> tuple[str, ...]:
