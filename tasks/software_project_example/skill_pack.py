@@ -300,6 +300,21 @@ def _run_git(*args: str, cwd: Path | str | None = None, capture: bool = False) -
     return result.stdout.strip() if capture else None
 
 
+def _changed_paths(*args: str, cwd: Path | str) -> list[str]:
+    """The paths `git diff --name-only` lists, each whole. With -z a space does not end a name and git does not
+    quote a non-ASCII one. A byte that is not UTF-8 becomes a surrogate escape, so two names never become one."""
+    try:
+        result = subprocess.run(['git', 'diff', '--name-only', '-z', *args], cwd=cwd, capture_output=True, check=True)
+    except subprocess.CalledProcessError as error:
+        raise SkillError(f'git diff --name-only {" ".join(args)} failed with exit status {error.returncode}') from None
+    return [name.decode('utf-8', 'surrogateescape') for name in result.stdout.split(b'\0') if name]
+
+
+def _shown(path: str) -> str:
+    """A path for text that is written as UTF-8: a surrogate escape, which UTF-8 refuses, is spelled out."""
+    return path.encode('utf-8', 'backslashreplace').decode('utf-8')
+
+
 def _upstream_credentials(repo: str) -> tuple[str, ...]:
     _, github_repo = git_url(repo)
     return GH_CREDENTIAL if github_repo and shutil.which('gh') else ()
@@ -642,14 +657,14 @@ def sync_upstream(cfg: SkillConfig, ctx: dict[str, Any]) -> dict[str, Any]:
             cwd=checkout, capture_output=True, text=True,
         )
         if merged.returncode != 0:
-            files = (_run_git('diff', '--name-only', '--diff-filter=U', cwd=checkout, capture=True) or '').split()
+            files = _changed_paths('--diff-filter=U', cwd=checkout)
             subprocess.run(['git', 'merge', '--abort'], cwd=checkout)
             issue_num = None
             known = [h for h in record['history'] if h.get('upstream_sha') == upstream_sha and h.get('issue')]
             if known:
                 issue_num = known[0]['issue']
             elif callable(gitea_api):
-                listing = '\n'.join(f'- `{f}`' for f in files) or '- (git reported no file names)'
+                listing = '\n'.join(f'- `{_shown(f)}`' for f in files) or '- (git reported no file names)'
                 body = (
                     f'`{base_branch}` on {upstream} moved to `{upstream_sha[:12]}`, and merging it '
                     f'into `main` conflicts in:\n\n{listing}\n\nThe upstream head is on the branch '
@@ -724,7 +739,7 @@ def export_delivery(cfg: SkillConfig, ctx: dict[str, Any]) -> dict[str, Any]:
     commits, stat = _diff_summary(checkout, team_base, synced_sha)
     sensitive: list[str] = []
     if commits is not None and protected:
-        changed = (_run_git('diff', '--name-only', f'{synced_sha or team_base}..HEAD', cwd=checkout, capture=True) or '').split()
+        changed = _changed_paths(f'{synced_sha or team_base}..HEAD', cwd=checkout)
         sensitive = [p for p in changed if matches_any(p, protected)]
 
     run_id = prepare_meta['run_id']
@@ -761,7 +776,7 @@ def export_delivery(cfg: SkillConfig, ctx: dict[str, Any]) -> dict[str, Any]:
         if github_repo and shutil.which('gh') and commits and not ctx.get('skip_pr'):
             sensitive_block = (
                 'This change touches protected paths — inspect these first:\n'
-                + '\n'.join(f'- `{p}`' for p in sensitive)
+                + '\n'.join(f'- `{_shown(p)}`' for p in sensitive)
                 if sensitive
                 else 'No protected paths were changed.'
             )
