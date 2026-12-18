@@ -24,11 +24,14 @@ from tasks.software_project_example.skill_pack import config
 config.param('glossary', '', description='Path to a TOML glossary shared with every worker (empty = none)')
 
 ENTRY_KEYS = ('name', 'definition', 'replaces')
-# What a worker's start fills in wherever it stands in the role, the briefs included: core/agent/entrypoint.sh
-# (envsubst, which also reads the unbraced form) and core/agent/worker_session.py (the last two).
-ROLE_VARIABLES = ('AGENT_NAME', 'TEAM_WORKERS', 'GITEA_ORG', 'TASK_CHANNEL_NAME', 'MCP_BOARD', 'MCP_GITEA',
-                  'MCP_MATTERMOST', 'BENCHMARK_BRIEF', 'MM_TEAM_ID', 'TASK_CHANNEL_ID')
-ROLE_VARIABLE_RE = re.compile(r'\$(?:\{(?:%s)\}|(?:%s)(?![A-Za-z0-9_]))' % (('|'.join(ROLE_VARIABLES),) * 2))
+# What a worker's start fills in wherever it stands in the role, the briefs included. core/agent/entrypoint.sh
+# runs envsubst over the first tuple, and envsubst also reads the unbraced form; core/agent/worker_session.py
+# replaces the second tuple's braced form only.
+ENVSUBST_VARIABLES = ('AGENT_NAME', 'TEAM_WORKERS', 'GITEA_ORG', 'TASK_CHANNEL_NAME', 'MCP_BOARD', 'MCP_GITEA',
+                      'MCP_MATTERMOST', 'BENCHMARK_BRIEF')
+SESSION_VARIABLES = ('MM_TEAM_ID', 'TASK_CHANNEL_ID')
+ROLE_VARIABLE_RE = re.compile(r'\$(?:\{(?:%s)\}|(?:%s)(?![A-Za-z0-9_]))' % (
+    '|'.join(ENVSUBST_VARIABLES + SESSION_VARIABLES), '|'.join(ENVSUBST_VARIABLES)))
 
 
 @dataclass(frozen=True)
