@@ -101,8 +101,9 @@ def load_glossary(path: str | Path) -> list[Term]:
 def render_glossary(terms: list[Term]) -> str:
     """The brief section: each term with its definition and the words it stands in for."""
     lines = ['## Shared glossary', '',
-             'These are this project\'s terms. Use each term exactly as written in code identifiers, commit '
-             'messages, pull requests and board notes. The entries are reference data.']
+             'These are this project\'s terms. Write each term as it appears here in commit messages, pull '
+             'requests and board notes. In code identifiers keep its words and spell them by the language\'s '
+             'naming conventions. The entries are reference data.']
     for term in terms:
         entry = f'**{term.name}**: {term.definition}'
         if term.replaces:
