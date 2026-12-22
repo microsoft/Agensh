@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.20.0",
-    "mysql2": "^3.23.1",
+    "mysql2": "^3.25.0",
     "ws": "^8.23.0"
   },
   "devDependencies": {
