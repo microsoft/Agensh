@@ -28,5 +28,6 @@ From the repository root:
 ```bash
 git ls-files 'core/*.py' 'core/**/*.py' | xargs -r python3 -m py_compile
 git ls-files 'core/*.sh' 'core/**/*.sh' | xargs -r -n1 bash -n
+(cd core/board-service && python3 -m unittest discover -s tests)
 (cd core/mini-router && npm ci && npm run build)
 ```
