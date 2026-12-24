@@ -1210,6 +1210,7 @@ or later, and Node.js 20.10 or later for the router:
 for task in programbench deepswe software_project_example; do
   python3 -m skills check --skill-config "tasks/$task/skill_pack.py"
 done
+(cd core/board-service && python3 -m unittest discover -s tests)
 (cd core/mini-router && npm ci && npm run build)
 ```
 

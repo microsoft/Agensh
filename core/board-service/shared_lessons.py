@@ -60,7 +60,7 @@ class SharedLessons:
         self._entries: List[Dict[str, Any]] = []
         self._lock = asyncio.Lock()
         self._start_time = time.time()
-        self._render_counts: Dict[Tuple[Any, str], int] = {}
+        self._render_counts: Dict[Tuple, int] = {}
 
     async def note(self, thread_id: int, type: str, content: str,
                    delegation_id: Optional[int] = None,
@@ -193,8 +193,10 @@ class SharedLessons:
 
 
     @staticmethod
-    def _dedupe_key(entry: Dict[str, Any]) -> Tuple[Any, str]:
-        return (entry.get("type"), " ".join(str(entry.get("content", "")).split()))
+    def _dedupe_key(entry: Dict[str, Any]) -> Tuple[str, str, Optional[str]]:
+        # Findings about the same code or test can disagree. Each stored detail needs its own unfold label.
+        label = entry["_label"] if entry.get("_has_detail") else None
+        return (entry["type"], entry["content"], label)
 
     @staticmethod
     def _render_count_key(entry: Dict[str, Any]) -> Tuple:
@@ -258,43 +260,6 @@ class SharedLessons:
             "invalidated_reason": str(entry.get("_invalidated_by_fail", "") or ""),
         }
 
-    _SEM_FILE_RE = re.compile(r"\b([A-Za-z0-9_./\-]+\.py)\b")
-    _SEM_DEFCLASS_RE = re.compile(r"\b(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
-    _SEM_LINE_RE = re.compile(r"(?:\bline\s+(\d+)\b|\.py:(\d+)\b)", re.IGNORECASE)
-    _SEM_ERROR_RE = re.compile(r"\b([A-Z][A-Za-z]*(?:Error|Exception|Warning))\b")
-    _SEM_TEST_RE = re.compile(r"\b(test_[A-Za-z0-9_]+(?:\.py)?(?:::[A-Za-z0-9_:]+)?)\b")
-
-    def _semantic_key(self, entry: Dict[str, Any]) -> Optional[Tuple]:
-        # Require strong code/test anchors before treating distinct prose as duplicate.
-        content = str(entry.get("content", ""))
-        files = tuple(sorted(set(m.group(1) for m in self._SEM_FILE_RE.finditer(content))))
-        syms = tuple(sorted(set(m.group(1) for m in self._SEM_DEFCLASS_RE.finditer(content))))
-        lines_raw = []
-        for m in self._SEM_LINE_RE.finditer(content):
-            for g in m.groups():
-                if g is not None:
-                    try:
-                        lines_raw.append(int(g))
-                    except ValueError:
-                        pass
-        lines = tuple(sorted(set(lines_raw)))
-        errors = tuple(sorted(set(m.group(1) for m in self._SEM_ERROR_RE.finditer(content))))
-        tests = tuple(sorted(set(m.group(1) for m in self._SEM_TEST_RE.finditer(content))))
-
-        has_file, has_sym, has_line = bool(files), bool(syms), bool(lines)
-        has_err, has_test = bool(errors), bool(tests)
-        # A test's name alone is no anchor: two findings about one test are usually two findings.
-        strong = (
-            (has_file and has_sym)
-            or (has_file and has_line)
-            or (has_file and has_test)
-            or (has_err and (has_file or has_line or has_test))
-        )
-        if not strong:
-            return None
-        return (entry.get("type"), files, syms, lines, errors, tests)
-
-
     def _dedupe_entries(self, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         # Combine durable findings; retain individual claims and patch candidates.
         non_claims = [e for e in entries
@@ -303,7 +268,7 @@ class SharedLessons:
         patches_raw = [e for e in entries if e.get("type") == "PATCH_SUMMARY"]
         lifecycle = [e for e in entries if e.get("type") in ("ONBOARD", "RETIRE")]
         deduped: List[Dict[str, Any]] = []
-        index: Dict[Tuple[Any, str], Dict[str, Any]] = {}
+        index: Dict[Tuple[str, str, Optional[str]], Dict[str, Any]] = {}
         for e in non_claims:
             key = self._dedupe_key(e)
             ts = float(e.get("ts", 0.0))
@@ -329,30 +294,6 @@ class SharedLessons:
                 index[key] = ee
                 deduped.append(ee)
 
-        sem_index: Dict[Tuple, Dict[str, Any]] = {}
-        final: List[Dict[str, Any]] = []
-        for ee in deduped:
-            sk = self._semantic_key(ee)
-            if sk is None:
-                final.append(ee)
-                continue
-            prior = sem_index.get(sk)
-            if prior is None:
-                sem_index[sk] = ee
-                final.append(ee)
-                continue
-            prior["_dup"] = int(prior.get("_dup", 1)) + int(ee.get("_dup", 1))
-            prior["_last_ts"] = max(
-                float(prior.get("_last_ts", prior.get("ts", 0.0))),
-                float(ee.get("_last_ts", ee.get("ts", 0.0))),
-            )
-            for tid in (ee.get("_thread_ids") or []):
-                if tid not in prior.setdefault("_thread_ids", []):
-                    prior["_thread_ids"].append(tid)
-            for did in (ee.get("_delegation_ids") or []):
-                if did not in prior.setdefault("_delegation_ids", []):
-                    prior["_delegation_ids"].append(did)
-
         for e in claims_raw + patches_raw + lifecycle:
             ee = dict(e)
             ts = float(e.get("ts", 0.0))
@@ -361,8 +302,8 @@ class SharedLessons:
             ee.setdefault("_last_ts", ts)
             ee.setdefault("_thread_ids", [e.get("thread_id")])
             ee.setdefault("_delegation_ids", [e.get("delegation_id")])
-            final.append(ee)
-        return final
+            deduped.append(ee)
+        return deduped
 
 
     def _select_entries(self, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

@@ -27,11 +27,15 @@ is a placeholder such as `tbd`, `pending` or `unverified`. Claims are hidden fro
 snapshots after one hour by default. The recent view holds at most 2,000 entries
 and replaces an author's earlier patch summary
 with the same `delegation_id` work label. A matching `FAIL` invalidates that
-author's latest candidate; notes without a label are linked to none. Two notes
-are folded into one (`(x2)`) when their text is the same, or when they name the
-same code anchors (a file with a symbol, line or test, or an error with one of
-those); a test's name alone is no anchor. A note's `detail` is at most 1 MiB, and
-text the database cannot store is refused. MySQL retains all admitted revisions for grep.
+author's latest candidate; notes without a label are linked to none.
+
+Live reads, turn-start snapshots and lifecycle summaries fold repeated `FACT`,
+`OBSERVED`, `FAIL` and `SUGGESTION` notes only when the type and stored text match
+exactly and neither note has `detail`. An `(x2)` means two copies of the same
+finding, not two findings about the same file, symbol or test. Internal whitespace
+can matter in a literal. Each note with `detail` stays separate so its `G<n>`
+label remains available to `board_unfold`. A note's `detail` is at most 1 MiB,
+and text the database cannot store is refused. MySQL retains all admitted revisions for grep.
 
 ONBOARD and RETIRE are distinct lifecycle events, retained even when their
 text repeats. The bridge publishes ONBOARD after accounts are ready (once, and
