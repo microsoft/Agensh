@@ -142,6 +142,16 @@ class NameThatIsNotUtf8(GitFixture):
         self.assertEqual(_shown('bad\udcff.md').encode('utf-8'), b'bad\\udcff.md')
         self.assertEqual(_shown('docs/café.md'), 'docs/café.md')
 
+    def test_shown_names_stay_distinct_on_one_line(self) -> None:
+        names = ['bad\udcff.md', 'bad\\udcff.md', 'two\nlines.md', 'two\\nlines.md', 'two\rlines.md']
+        shown = [_shown(name) for name in names]
+        self.assertEqual(len(set(shown)), len(names))
+        for label in shown:
+            self.assertNotIn('\n', label)
+            self.assertNotIn('\r', label)
+            label.encode('utf-8')
+        self.assertEqual(_shown('my notes/café.md'), 'my notes/café.md')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -311,8 +311,10 @@ def _changed_paths(*args: str, cwd: Path | str) -> list[str]:
 
 
 def _shown(path: str) -> str:
-    """A path for text that is written as UTF-8: a surrogate escape, which UTF-8 refuses, is spelled out."""
-    return path.encode('utf-8', 'backslashreplace').decode('utf-8')
+    """A path for a line of text that is written as UTF-8. A surrogate escape, which UTF-8 refuses, is spelled
+    out, and so is a line break. A backslash in the name is doubled first, so no two names are shown alike."""
+    escaped = path.replace('\\', '\\\\').replace('\n', '\\n').replace('\r', '\\r')
+    return escaped.encode('utf-8', 'backslashreplace').decode('utf-8')
 
 
 def _upstream_credentials(repo: str) -> tuple[str, ...]:
