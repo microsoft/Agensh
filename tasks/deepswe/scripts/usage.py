@@ -92,7 +92,8 @@ def session_calls(path: Path) -> dict:
                         codex_total = total
                         calls[f"{member.name}:{index}"] = dict(
                             inputTokens=count(last.get("input_tokens")), outputTokens=count(last.get("output_tokens")),
-                            cacheReadTokens=count(last.get("cached_input_tokens")), cacheWriteTokens=0)
+                            cacheReadTokens=count(last.get("cached_input_tokens")),
+                            cacheWriteTokens=count(last.get("cache_write_input_tokens")))
                     continue
                 message = event.get("message") if event.get("type") == "assistant" else None
                 if (isinstance(message, dict) and isinstance(message.get("usage"), dict)
