@@ -2,70 +2,87 @@
   "mcpServers": {
     "gitea": {
       "type": "stdio",
-      "timeout": "${MCP_TOOL_TIMEOUT_MS}",
+      "timeout": 180000,
       "deferTools": "never",
       "command": "${AGENT_NODE}",
       "args": [
-        "/opt/agensh/mcp/notice_shim.cjs",
+        "${AGENT_DIR}/mcp/notice_shim.cjs",
         "--",
-        "/usr/local/bin/gitea-mcp",
+        "${GITEA_MCP_BIN}",
         "-t",
         "stdio"
       ],
       "env": {
+        "NODE_OPTIONS": "",
         "MCP_SERVER_NAME": "gitea",
-        "MCP_TOOL_POLICY_FILE": "/opt/agensh/config/mcp_allowed_tools.json",
-        "MCP_TOOL_METADATA_FILE": "/opt/agensh/config/mcp_tool_metadata.json",
+        "MCP_TOOL_POLICY_FILE": "${AGENT_DIR}/config/mcp_allowed_tools.json",
+        "MCP_TOOL_METADATA_FILE": "${AGENT_DIR}/config/mcp_tool_metadata.json",
         "BOARD_SERVICE_URL": "${BOARD_SERVICE_URL}",
+        "BOARD_TOKEN": "${BOARD_TOKEN}",
         "AGENT_NAME": "${AGENT_NAME}",
+        "AGENT_HARNESS": "${AGENT_HARNESS}",
+        "TOOL_OUTPUT_BYTES": "${MCP_OUTPUT_BYTES}",
         "GITEA_HOST": "${GITEA_HOST}",
-        "GITEA_ACCESS_TOKEN": "${GITEA_TOKEN}",
-        "GITEA_INSECURE": "true",
+        "GITEA_ACCESS_TOKEN": "",
+        "GITEA_INSECURE": "${GITEA_INSECURE}",
         "MCP_TOOL_PREFIX": "${MCP_GITEA}"
       }
     },
     "mattermost": {
       "type": "stdio",
-      "timeout": "${MCP_TOOL_TIMEOUT_MS}",
+      "timeout": 180000,
       "deferTools": "never",
       "command": "${AGENT_NODE}",
       "args": [
-        "/opt/agensh/mcp/notice_shim.cjs",
+        "${AGENT_DIR}/mcp/notice_shim.cjs",
         "--",
-        "/usr/local/bin/mcp-server-mattermost"
+        "${MATTERMOST_MCP_BIN}"
       ],
       "env": {
+        "NODE_OPTIONS": "",
         "MCP_SERVER_NAME": "mattermost",
-        "MCP_TOOL_POLICY_FILE": "/opt/agensh/config/mcp_allowed_tools.json",
-        "MCP_TOOL_METADATA_FILE": "/opt/agensh/config/mcp_tool_metadata.json",
+        "MCP_TOOL_POLICY_FILE": "${AGENT_DIR}/config/mcp_allowed_tools.json",
+        "MCP_TOOL_METADATA_FILE": "${AGENT_DIR}/config/mcp_tool_metadata.json",
         "BOARD_SERVICE_URL": "${BOARD_SERVICE_URL}",
+        "BOARD_TOKEN": "${BOARD_TOKEN}",
         "AGENT_NAME": "${AGENT_NAME}",
+        "AGENT_HARNESS": "${AGENT_HARNESS}",
+        "TOOL_OUTPUT_BYTES": "${MCP_OUTPUT_BYTES}",
         "MATTERMOST_URL": "${MATTERMOST_HOST}",
-        "MATTERMOST_TOKEN": "${MATTERMOST_TOKEN}",
+        "MATTERMOST_TOKEN": "",
         "MATTERMOST_LOG_LEVEL": "WARNING",
         "MATTERMOST_LOG_FORMAT": "text",
         "MATTERMOST_VERIFY_SSL": "false",
+        "FASTMCP_SHOW_SERVER_BANNER": "false",
+        "FASTMCP_CHECK_FOR_UPDATES": "off",
+        "PYTHONPATH": "",
+        "PYTHONHOME": "",
         "MCP_TOOL_PREFIX": "${MCP_MATTERMOST}"
       }
     },
     "board": {
       "type": "stdio",
-      "timeout": "${MCP_TOOL_TIMEOUT_MS}",
+      "timeout": 180000,
       "deferTools": "never",
       "command": "${AGENT_NODE}",
       "args": [
-        "/opt/agensh/mcp/notice_shim.cjs",
+        "${AGENT_DIR}/mcp/notice_shim.cjs",
         "--",
         "${AGENT_NODE}",
-        "/opt/agensh/mcp/board.cjs"
+        "${AGENT_DIR}/mcp/board.cjs"
       ],
       "env": {
+        "NODE_OPTIONS": "",
         "MCP_SERVER_NAME": "board",
-        "MCP_TOOL_POLICY_FILE": "/opt/agensh/config/mcp_allowed_tools.json",
-        "MCP_TOOL_METADATA_FILE": "/opt/agensh/config/mcp_tool_metadata.json",
+        "MCP_TOOL_POLICY_FILE": "${AGENT_DIR}/config/mcp_allowed_tools.json",
+        "MCP_TOOL_METADATA_FILE": "${AGENT_DIR}/config/mcp_tool_metadata.json",
         "BOARD_SERVICE_URL": "${BOARD_SERVICE_URL}",
+        "BOARD_TOKEN": "${BOARD_TOKEN}",
         "AGENT_NAME": "${AGENT_NAME}",
+        "AGENT_HARNESS": "${AGENT_HARNESS}",
+        "TOOL_OUTPUT_BYTES": "${MCP_OUTPUT_BYTES}",
         "BOARD_IDS": "${BOARD_IDS}",
+        "ACP_SOCKET_DIR": "${ACP_SOCKET_DIR}",
         "MCP_TOOL_PREFIX": "${MCP_BOARD}"
       }
     }

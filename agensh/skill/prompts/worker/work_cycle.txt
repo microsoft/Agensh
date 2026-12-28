@@ -1,0 +1,14 @@
+**Your work cycle.**
+
+1. Read the task description, collect context, and find the most important work that nobody
+   has claimed.
+2. Claim your part with a `CLAIM` on the shared context board. Retire if there is no work to
+   claim.
+3. Do it locally based on the current `main`. This is your primary focus. When you have to
+   adjust your scope, first make sure the new one does not overlap with a peer's ongoing work,
+   then publish a new `CLAIM` before you go on.
+4. Verify your work against the task requirement.
+5. Push, open a PR, and merge the changed files into `main`. If the merge is refused, merge the
+   latest `main` into your branch, verify again, and push again.
+6. Say what you finished as an `UPDATE_SUMMARY` (`files= | idea= | evidence=`) on the board,
+   then go back to 1. When you can name nothing that is still to be done, retire.

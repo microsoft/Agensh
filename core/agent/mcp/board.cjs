@@ -1,24 +1,27 @@
 #!/usr/bin/env node
 /**
- * Expose board read/write, history search and detail expansion as stdio MCP tools.
- * Bind requests to this worker's identity; the HTTP service enforces membership.
+ * Expose board read/write, history search and detail expansion as stdio MCP tools, and, where the run's
+ * pack has it so (BOARD_EDITS), the change and the deletion of a note. Where every worker that retires is
+ * replaced (REPLACE_RETIRED=always), the retire tool does not ask what decides nothing.
+ * Bind requests to this worker's identity; the HTTP service enforces membership, and
+ * takes a request only with the run's token (BOARD_TOKEN).
  */
 "use strict";
 
 const { readFileSync } = require("node:fs");
-const readline = require("node:readline");
 const http = require("node:http");
 const https = require("node:https");
 const { URL } = require("node:url");
 
-const BOARD_URL = process.env.BOARD_SERVICE_URL || "http://board-service:8660";
+const BOARD_URL = process.env.BOARD_SERVICE_URL;
+if (!BOARD_URL) throw new Error("mcp-board requires BOARD_SERVICE_URL");
 const AGENT = process.env.AGENT_NAME || "unknown-agent";
 const BOARD_IDS = (process.env.BOARD_IDS || "").split(",").map((s) => s.trim()).filter(Boolean);
 if (BOARD_IDS.length !== 1) throw new Error("mcp-board requires exactly one board in BOARD_IDS");
 const BOARD_ID = BOARD_IDS[0];
 const MAX_BOARD_ENTRIES = 2000;
 // A tool as the model calls it: its harness puts MCP_TOOL_PREFIX before the name (board- under Copilot,
-// mcp__board__ under Claude Code, Pi and Codex; core/agent/harness_config.py).
+// mcp__board__ under Claude Code, Codex and Pi; core/agent/harness_config.py).
 const tool = (name) => (process.env.MCP_TOOL_PREFIX || "") + name;
 
 // The account that holds this worker's slot now: the bridge passes it to the harness for each generation; a
@@ -26,7 +29,7 @@ const tool = (name) => (process.env.MCP_TOOL_PREFIX || "") + name;
 function workerAccount() {
     if (process.env.WORKER_ACCOUNT) return process.env.WORKER_ACCOUNT;
     try {
-        const record = JSON.parse(readFileSync(`${process.env.ACP_SOCKET_DIR || "/var/run/acp"}/current-turn.json`, "utf8"));
+        const record = JSON.parse(readFileSync(`${process.env.ACP_SOCKET_DIR}/current-turn.json`, "utf8"));
         if (record && typeof record.username === "string" && record.username) return record.username;
     } catch { /* no record: the slot's own name */ }
     return AGENT;
@@ -35,6 +38,10 @@ function workerAccount() {
 function log(...args) {
     process.stderr.write("[mcp-board] " + args.map(String).join(" ") + "\n");
 }
+
+// How long the board may take to answer a request: less than a harness waits for a tool, so that the
+// worker is told what happened.
+const BOARD_TIMEOUT_MS = 60_000;
 
 function httpRequest(method, path, body) {
     return new Promise((resolve, reject) => {
@@ -49,6 +56,7 @@ function httpRequest(method, path, body) {
                 path: u.pathname + u.search,
                 headers: {
                     "Content-Type": "application/json",
+                    ...(process.env.BOARD_TOKEN ? { "X-Board-Token": process.env.BOARD_TOKEN } : {}),
                     ...(payload ? { "Content-Length": String(payload.length) } : {}),
                 },
             },
@@ -64,9 +72,13 @@ function httpRequest(method, path, body) {
                     }
                     resolve({ status: res.statusCode || 0, text, json });
                 });
+                // An answer that is cut off (the board stopped in the middle of it) never ends.
+                res.on("close", () => reject(new Error("the board's answer was cut off")));
+                res.on("error", reject);
             }
         );
         req.on("error", reject);
+        req.setTimeout(BOARD_TIMEOUT_MS, () => req.destroy(new Error(`the board did not answer in ${BOARD_TIMEOUT_MS / 1000}s`)));
         if (payload) req.write(payload);
         req.end();
     });
@@ -78,7 +90,7 @@ const TOOLS = [
         name: "board_read",
         description:
             `Read the shared context board. Returns the full recent board ` +
-            `(FACT / OBSERVED / FAIL / PATCH_SUMMARY / CLAIM / SUGGESTION / ONBOARD / RETIRE), newest ${MAX_BOARD_ENTRIES} if the ` +
+            `(FACT / OBSERVED / FAIL / UPDATE_SUMMARY / CLAIM / SUGGESTION / ONBOARD / RETIRE), newest ${MAX_BOARD_ENTRIES} if the ` +
             `board is larger than that. ` +
             `For anything older than the board still holds, use ${tool("board_grep")}. ` +
             (BOARD_IDS.length ? `You have access to boards: ${BOARD_IDS.join(", ")}.` : ""),
@@ -100,12 +112,14 @@ const TOOLS = [
     {
         name: "board_write",
         description:
-            `Write a typed gist to the shared context board. Types: FACT, OBSERVED, FAIL, PATCH_SUMMARY, CLAIM, ` +
-            `SUGGESTION. FACT/OBSERVED/FAIL/CLAIM: max 100 chars. PATCH_SUMMARY: max 300 chars, in the format ` +
+            `Write a typed gist to the shared context board. Types: FACT, OBSERVED, FAIL, UPDATE_SUMMARY, CLAIM, ` +
+            `SUGGESTION. FACT/OBSERVED/FAIL/CLAIM: max 100 chars. UPDATE_SUMMARY: max 300 chars, in the format ` +
             `"files=A/B/C | idea=D | evidence=E"; the evidence is required and cannot be tbd/pending/unverified/etc. ` +
             `SUGGESTION: max 300 chars, for an area owned by others, use format ` +
             `"change=... | evidence=..." with concrete supporting evidence. ` +
-            `Server runs a deterministic verifier; returns "admitted" or "rejected" with reason. ` +
+            `The server checks the entry's form (nothing it says is verified) and returns "admitted" or ` +
+            `"rejected" with reason. ` +
+            (process.env.BOARD_CLAIM_TTL_SECONDS ? "" : `Your CLAIM is shown until you write another or retire: name all that you are on in it. `) +
             `Pass "detail" to store the FULL text behind the gist: peers see only your short gist, ` +
             `and can expand yours on demand with ${tool("board_unfold")} using the label returned here. ` +
             `Use it for anything too long for the cap — command output, a full error, a file listing.`,
@@ -114,7 +128,7 @@ const TOOLS = [
             properties: {
                 type: {
                     type: "string",
-                    enum: ["FACT", "OBSERVED", "FAIL", "PATCH_SUMMARY", "CLAIM", "SUGGESTION"],
+                    enum: ["FACT", "OBSERVED", "FAIL", "UPDATE_SUMMARY", "CLAIM", "SUGGESTION"],
                 },
                 content: { type: "string", description: "The short gist (see caps above)" },
                 detail: {
@@ -128,15 +142,19 @@ const TOOLS = [
                     description:
                         "The unit of work this note belongs to — a short label for the sub-task you are " +
                         "on, e.g. \"python-parser\". Reuse the SAME id for every note about that " +
-                        "sub-task: a refined PATCH_SUMMARY then REPLACES your earlier one instead " +
-                        "of peers reading a stale candidate, and a FAIL strikes your own patch " +
+                        "sub-task: a refined UPDATE_SUMMARY then REPLACES your earlier one instead " +
+                        "of peers reading a stale one, and a FAIL strikes your own update " +
                         "summary. A fresh id per note silently disables both, and a note without one " +
-                        "is linked to none: each PATCH_SUMMARY stands, and a FAIL strikes none.",
+                        "is linked to none: each UPDATE_SUMMARY stands, and a FAIL strikes none.",
                 },
             },
             required: ["type", "content"],
         },
         handler: async ({ type, content, detail, delegation_id }) => {
+            // (The system writes these: RETIRE ends the worker's session.)
+            if (["RETIRE", "ONBOARD"].includes(String(type).toUpperCase())) {
+                throw new Error(`${tool("board_write")}: ${type} is the system's; ${tool("retire")} retires you`);
+            }
             const r = await httpRequest("POST", `/board/${encodeURIComponent(BOARD_ID)}/note`, {
                 thread_id: AGENT,
                 turn_id: process.env.ACP_TURN_ID || null,
@@ -145,7 +163,9 @@ const TOOLS = [
                 detail: detail || null,
                 delegation_id: delegation_id || null,
             });
-            if (r.status >= 500) throw new Error(`${tool("board_write")} ${r.status}: ${r.text}`);
+            // A note the board refuses for its form is an answer (status "rejected", with the reason); one it
+            // does not take at all (no token, no member of the board) is an error, and is not written.
+            if (r.status >= 400) throw new Error(`${tool("board_write")} ${r.status}: ${r.text}`);
             return JSON.stringify(r.json || { status: "error", detail: r.text });
         },
     },
@@ -184,8 +204,8 @@ const TOOLS = [
                     description:
                         "Optional filter on note type, '|' separated (a note has exactly one " +
                         "type, so these OR together). One or more of FACT, OBSERVED, FAIL, " +
-                        "PATCH_SUMMARY, CLAIM, SUGGESTION, ONBOARD, RETIRE. Omit to search all types. " +
-                        "e.g. \"FAIL|PATCH_SUMMARY\" to see only what was ruled out or fixed.",
+                        "UPDATE_SUMMARY, CLAIM, SUGGESTION, ONBOARD, RETIRE. Omit to search all types. " +
+                        "e.g. \"FAIL|UPDATE_SUMMARY\" to see only what was ruled out or finished.",
                 },
             },
             required: [],
@@ -255,27 +275,129 @@ const TOOLS = [
     },
 ];
 
-TOOLS.push({
+if (process.env.BOARD_EDITS === "true") {
+    const answer = async (name, path, body) => {
+        const r = await httpRequest("POST", `/board/${encodeURIComponent(BOARD_ID)}/${path}`, { thread_id: AGENT, ...body });
+        if (r.status >= 400) throw new Error(`${tool(name)} ${r.status}: ${r.text}`);
+        return JSON.stringify(r.json || { status: "error", detail: r.text });
+    };
+    TOOLS.push({
+        name: "board_edit",
+        description:
+            `Change a gist on the shared context board that has turned out wrong or out of date, whoever wrote it. ` +
+            `What you do not pass stays as it is; the new text is checked as a new entry's is. Peers are shown the ` +
+            `change, and the gist has a new label from then on, which is returned. A CLAIM is changed by its author ` +
+            `only, unless its author has retired; ONBOARD, RETIRE and the system's own entries are not changed. ` +
+            `If somebody has changed or deleted the gist meanwhile, the answer is "rejected" and says what it is now.`,
+        inputSchema: {
+            type: "object",
+            properties: {
+                label: { type: "string", description: "The gist's label, which the board shows before it, e.g. \"G34\"" },
+                content: { type: "string", description: `The new short gist (the caps of ${tool("board_write")})` },
+                detail: { type: "string", description: "The new full text behind the gist; an empty one removes it" },
+                type: {
+                    type: "string",
+                    enum: ["FACT", "OBSERVED", "FAIL", "UPDATE_SUMMARY", "CLAIM", "SUGGESTION"],
+                    description: "The new type",
+                },
+            },
+            required: ["label"],
+        },
+        handler: ({ label, content, detail, type }) => answer("board_edit", "edit", {
+            label: String(label ?? ""), content: content ?? null, detail: detail ?? null, type: type ?? null,
+        }),
+    }, {
+        name: "board_delete",
+        description:
+            `Delete gists from the shared context board that are wrong or no longer of use, whoever wrote them. ` +
+            `Peers who have read one are told. What ${tool("board_edit")} does not change, this does not delete.`,
+        inputSchema: {
+            type: "object",
+            properties: {
+                labels: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "Labels to delete, e.g. [\"G12\",\"G34\"]. Max 100.",
+                },
+                reason: { type: "string", description: "Why, for your peers. Max 100 chars." },
+            },
+            required: ["labels"],
+        },
+        handler: ({ labels, reason }) => answer("board_delete", "delete", {
+            labels: (Array.isArray(labels) ? labels : [labels]).filter(Boolean).map(String), reason: reason ?? null,
+        }),
+    });
+}
+
+// Whether a retiring worker can name work that is still to be done and that no peer has claimed: what it passes
+// decides whether a new agent takes its place. Models pass it in words or as a boolean.
+function moreWork(value) {
+    if (value === true || value === false) return value;
+    const answer = String(value ?? "").trim().toLowerCase();
+    if (["yes", "y", "true"].includes(answer)) return true;
+    if (["no", "n", "false"].includes(answer)) return false;
+    return null;
+}
+
+// Record the RETIRE that ends this worker's session, with its answer when it was asked for one.
+async function retire(content, detail, more) {
+    const r = await httpRequest("POST", `/board/${encodeURIComponent(BOARD_ID)}/note`, {
+        thread_id: AGENT,
+        turn_id: process.env.ACP_TURN_ID || null,
+        type: "RETIRE",
+        content,
+        detail,
+        more_work: more,
+    });
+    if (r.status >= 400) throw new Error(`${tool("retire")} ${r.status}: ${r.text}`);
+    const result = JSON.stringify(r.json || { status: "error", detail: r.text });
+    if (!r.json || r.json.status !== "admitted") throw new Error(`${tool("retire")} rejected: ${result}`);
+    return result;
+}
+
+TOOLS.push(process.env.REPLACE_RETIRED === "always" ? {
     name: "retire",
     description:
         "Known unfinished behavior in your claimed area remains your responsibility. " +
         "Publishing a limitation does not complete that work. Address shared dependencies " +
         "that block other commands before moving on; retire only after completing your " +
         "claimed work or explicitly handing it over. First commit code " +
-        "and publish durable findings and patch summaries. Then record a RETIRE event " +
+        "and publish durable findings and update summaries. Then record a RETIRE event " +
         "on the shared board.",
     inputSchema: {
         type: "object",
         properties: { reason: { type: "string", description: "Optional explanation for retiring." } },
     },
-    handler: async ({ reason }) => {
-        const result = await TOOLS_BY_NAME.board_write.handler({
-            type: "RETIRE",
-            content: `Account @${workerAccount()} is retiring.`,
-            detail: reason || "All my work is complete.",
-        });
-        if (JSON.parse(result).status !== "admitted") throw new Error(`${tool("retire")} rejected: ${result}`);
-        return result;
+    handler: ({ reason }) => retire(`Account @${workerAccount()} is retiring.`, reason || "All my work is complete."),
+} : {
+    name: "retire",
+    description:
+        "End your session. Known unfinished work in your claimed area remains your responsibility. " +
+        "Publishing a limitation does not complete that work. Address shared dependencies " +
+        "that block your peers before moving on; retire only after completing your " +
+        "claimed work or explicitly handing it over. First merge your work " +
+        "and publish durable findings and update summaries. Pass `more_work`: \"yes\" if you can name " +
+        "work that is still to be done and that no peer has claimed, \"no\" if you cannot. " +
+        "Records a RETIRE event on the shared board.",
+    inputSchema: {
+        type: "object",
+        properties: {
+            more_work: {
+                type: "string",
+                enum: ["yes", "no"],
+                description:
+                    "Whether you can name work that is still to be done and that no peer has claimed: \"yes\" or \"no\".",
+            },
+        },
+        required: ["more_work"],
+    },
+    handler: async ({ more_work }) => {
+        const more = moreWork(more_work);
+        if (more === null) {
+            throw new Error(`${tool("retire")}: pass more_work as "yes" or "no": whether you can name ` +
+                "work that is still to be done and that no peer has claimed");
+        }
+        return await retire(`Account @${workerAccount()} is retiring. Unclaimed work left: ${more ? "yes" : "no"}.`, null, more);
     },
 });
 
@@ -354,15 +476,32 @@ async function handle(msg) {
 
 log(`starting; agent=${AGENT} board_url=${BOARD_URL} boards=${BOARD_IDS.join(",") || "(any)"}`);
 
-const rl = readline.createInterface({ input: process.stdin });
-rl.on("line", async (line) => {
+// The calls that are being answered: the input's end waits for them, so that a call sent just before it is
+// answered and not dropped.
+const answering = new Set();
+const receive = (line) => {
     line = line.trim();
     if (!line) return;
-    try {
-        const msg = JSON.parse(line);
-        await handle(msg);
-    } catch (e) {
-        log("parse error:", e.message);
-    }
+    const answered = (async () => {
+        try {
+            await handle(JSON.parse(line));
+        } catch (e) {
+            log("parse error:", e.message);
+        }
+    })();
+    answering.add(answered);
+    answered.finally(() => answering.delete(answered));
+};
+// Messages end at a line feed and at nothing else: node:readline ends a line at U+2028 as well, which a note may hold.
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+    const lines = (input + chunk).split("\n");
+    input = lines.pop();
+    lines.forEach(receive);
 });
-rl.on("close", () => process.exit(0));
+process.stdin.on("end", async () => {
+    receive(input);
+    await Promise.allSettled([...answering]);
+    process.exit(0);
+});

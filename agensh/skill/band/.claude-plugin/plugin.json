@@ -1,0 +1,7 @@
+{
+  "name": "agensh",
+  "version": "1.6.0",
+  "description": "Shows the agents of an Agensh team above the prompt of the session that started it: what each has claimed, the tokens it has used, and what they said last.",
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}

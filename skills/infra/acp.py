@@ -1,13 +1,15 @@
 """A small client for the Agent Client Protocol, to give a skill's agent its prompts.
 
-The agent's harness runs behind core/agent/acp_bridge.py in its own container; `command` is how to
-reach the bridge's socket (docker exec -i CONTAINER python3 /opt/agensh/acp_stdio.py). The
-client opens one session and sends one prompt at a time; the agent's last message is its answer.
+`command` is an ACP agent that speaks on its standard input and output: the adapter of the run's harness
+(core/agent/<harness>/acp.py), started in the agent's directory `cwd`. The client opens one session and
+sends one prompt at a time; the agent's last message is its answer.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 import threading
 import time
@@ -22,8 +24,9 @@ class AcpError(Exception):
 
 
 class AcpClient:
-    def __init__(self, command, cwd, transcript=None, stderr=None):
+    def __init__(self, command, cwd, transcript=None, stderr=None, env=None):
         self.command, self.cwd, self.transcript, self.stderr_path = list(command), cwd, transcript, stderr
+        self.env = env
         self.process = None
         self.session = None
         self.lock = threading.Lock()            # writes to the agent and request numbers
@@ -32,9 +35,8 @@ class AcpClient:
         self.replies = {}
         self.next_id = 0
         self.closed = False                     # the connection ended
+        self.gone = False                       # ended for good (shut): no round starts it again
         self.message, self.last_message = [], ''
-        self.updates = 0
-        self.tools = 0
 
     # -- transport
     def start(self):
@@ -43,7 +45,9 @@ class AcpClient:
             self.closed, self.replies, self.session = False, {}, None
         stderr = open(self.stderr_path, 'ab') if self.stderr_path else subprocess.DEVNULL
         try:
-            self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
+            # In a session of its own, so that close() can stop the harness with the tools it left running.
+            self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                                            cwd=self.cwd, env=self.env, start_new_session=True)
         finally:
             if self.stderr_path:
                 stderr.close()
@@ -64,10 +68,13 @@ class AcpClient:
     def send(self, message):
         line = json.dumps(dict(jsonrpc='2.0', **message), ensure_ascii=False)
         with self.lock:
+            process = self.process
+            if process is None:
+                raise AcpError('the agent\'s connection ended')    # close() has put it away
             self.record('to_agent', message)
             try:
-                self.process.stdin.write((line + '\n').encode())
-                self.process.stdin.flush()
+                process.stdin.write((line + '\n').encode())
+                process.stdin.flush()
             except (BrokenPipeError, OSError, ValueError) as error:
                 raise AcpError(f'the agent\'s connection ended ({error})') from None
 
@@ -119,7 +126,6 @@ class AcpClient:
             self.send(dict(id=message['id'], error=dict(code=-32601, message='not supported by this client')))
 
     def update(self, update):
-        self.updates += 1
         kind = update.get('sessionUpdate')
         if kind == 'agent_message_chunk':
             content = update.get('content') or {}
@@ -127,7 +133,6 @@ class AcpClient:
                 self.message.append(content.get('text') or '')
         elif kind == 'tool_call':
             # What the agent says after its last tool call is its answer.
-            self.tools += 1
             self.keep_message()
 
     def keep_message(self):
@@ -149,11 +154,11 @@ class AcpClient:
         return reply.get('result') or {}
 
     def wait(self, identifier, timeout):
-        end = time.monotonic() + timeout
+        end = None if callable(timeout) else time.monotonic() + timeout
         with self.condition:
             while identifier not in self.replies:
-                remaining = end - time.monotonic()
-                if self.closed:
+                remaining = timeout() if end is None else end - time.monotonic()
+                if self.closed or self.gone:
                     raise AcpError('the agent\'s connection ended')
                 if remaining <= 0:
                     return None
@@ -162,8 +167,11 @@ class AcpClient:
 
     # -- rounds
     def prompt(self, text, timeout, grace=60):
-        """One round: send the prompt, wait for the turn to end. Past `timeout` the turn is cancelled."""
-        self.message, self.last_message = [], ''
+        """One round: send the prompt, wait for the turn to end. Past `timeout` (seconds, or a function that says how
+        many are left now) the turn is cancelled."""
+        self.message, self.last_message, began = [], '', time.monotonic()
+        if self.gone:
+            return Reply('', False, 'the agent was ended with its run', 'error')
         try:
             if self.process is None or self.closed or not self.session:
                 # Never started, its connection ended, or its start failed: a new one.
@@ -188,8 +196,10 @@ class AcpClient:
                     # A turn that has not ended would put its words in the next round's answer: the next round
                     # starts on a new connection.
                     self.close()
-                return Reply(answer, False, f'no result within {timeout:g} s', 'cancelled')
+                return Reply(answer, False, f'no result within {time.monotonic() - began:.0f} s', 'cancelled')
         except AcpError as error:
+            if self.gone:
+                self.close()    # one that a round started while it was being ended
             return Reply(self.answer(), False, str(error), 'error')
         if 'error' in reply:
             return Reply(self.answer(), False, str((reply['error'] or {}).get('message') or reply['error']), 'error')
@@ -207,9 +217,17 @@ class AcpClient:
             except AcpError:
                 pass
 
-    def close(self):
-        process = self.process
-        self.session = None
+    def shut(self):
+        """End the agent for good (its run is ending): a round that waits for it has its answer at once, that
+        there is none, and no later round starts it again."""
+        self.gone = True
+        self.close(grace=0.5)
+
+    def close(self, grace=10):
+        # Whoever waits for an answer of this connection is told now that it has ended: its reader may be busy.
+        with self.condition:
+            process, self.process, self.session, self.closed = self.process, None, None, True
+            self.condition.notify_all()
         if process is None:
             return
         try:
@@ -217,9 +235,15 @@ class AcpClient:
         except OSError:
             pass
         try:
-            process.wait(timeout=10)
+            process.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
-        process.stdout.close()
-        self.process = None
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            process.stdout.close()
+        except (OSError, ValueError):
+            pass

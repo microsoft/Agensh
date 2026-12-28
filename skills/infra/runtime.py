@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import datetime
 import importlib.util
@@ -36,9 +36,7 @@ def mcp_tool_prefixes(run_config: RunConfig) -> dict[str, str]:
     spec = importlib.util.spec_from_file_location('agensh_harness_config', ROOT / 'core/agent/harness_config.py')
     harness_config = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(harness_config)
-    harness = ((run_config.agent.get('environment') or {}).get('AGENT_HARNESS') or os.environ.get('AGENT_HARNESS')
-               or harness_config.load_config(resolve=False).harness)
-    return harness_config.mcp_tool_prefixes(harness)
+    return harness_config.mcp_tool_prefixes(run_config.harness)
 
 
 def _encode_state(value: Any) -> Any:
@@ -77,27 +75,26 @@ class _WorkerTracker:
         self.in_turn = False
         self.retired = False
         self.last_event_at: float | None = None
+        # Its sub-agents that are at work, also after its turn (the harness wakes the worker when one is done).
+        self.agents: set[str] = set()
 
 
 class Runtime:
-    """Runs a SkillConfig against a Host (DockerHost in production, skills.infra.testing.FakeHost in tests)."""
+    """Runs a SkillConfig against a Host (NativeHost, for a team on this system)."""
 
     def __init__(
         self,
         config: SkillConfig,
         host: Host,
-        *,
-        run_config: RunConfig | None = None,
-        directory: Path | str | None = None,
+        run_config: RunConfig,
     ):
         self.config = config
         self.host = host
-        self.run_config = run_config or RunConfig(seconds=getattr(host, 'seconds', 3600.0),
-                                                  board=getattr(host, 'board_id', 'team-top'),
-                                                  workers=host.slots())
-        self.end = float(self.run_config.seconds)
+        self.run_config = run_config
+        # A run without a time limit never reaches its end: what is scheduled before the end never comes.
+        self.end = float('inf') if self.run_config.seconds is None else float(self.run_config.seconds)
         self.mcp_tool_prefixes = mcp_tool_prefixes(self.run_config)
-        self.directory = Path(directory or getattr(host, 'directory', self.run_config.directory))
+        self.directory = Path(run_config.directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         (self.directory / 'runs').mkdir(parents=True, exist_ok=True)
 
@@ -110,7 +107,7 @@ class Runtime:
         self._cache: dict[str, tuple[float, Any]] = {}
         self._state_lock = threading.Lock()
         self._log_lock = threading.Lock()
-        self.logs: list[tuple[str, str]] = []
+        self._host_errors: dict[str, str] = {}
         self._agent_sem = threading.Semaphore(max(1, int(self.run_config.agent_slots)))
 
         # Active hooks
@@ -150,16 +147,12 @@ class Runtime:
         # Concurrency & serialization
         self._pool = ThreadPoolExecutor(max_workers=max(8, self.run_config.agent_slots + 4),
                                         thread_name_prefix='skills-hook')
-        self._in_flight: dict[Future, str] = {}
         self._serial_running: set[str] = set()
         self._serial_pending: dict[str, list[tuple[HookSpec, dict[str, Any] | None]]] = {}
         # A restarted runtime numbers its runs after the ones already recorded.
         self._run_seq = max((int(path.name.split('-', 1)[0]) for path in (self.directory / 'runs').iterdir()
                              if path.name.split('-', 1)[0].isdigit()), default=0)
         self._schedule_errors: dict[str, str] = {}
-        self.errors: list[tuple[str, str]] = []
-        self.runs: list[dict[str, Any]] = []
-        self.stop_requested: dict[str, Any] | None = None
 
     # ---- clock & worker queries
     def now(self) -> float:
@@ -201,8 +194,8 @@ class Runtime:
         tracker = self._tracker(slot)
         activity = self.host.activity(slot)
         candidates = [t for t in (activity, tracker.last_event_at) if t is not None]
-        if not candidates:
-            # Not started yet (the wake ramp has not reached it): not idle.
+        if not candidates or tracker.agents:
+            # Not started yet (the wake ramp has not reached it), or waiting for a sub-agent of its own: not idle.
             return 0.0
         return max(0.0, now - max(candidates))
 
@@ -224,9 +217,6 @@ class Runtime:
         return path
 
     def note_stop_requested(self, record: dict[str, Any]) -> None:
-        with self._lock:
-            if self.stop_requested is None:
-                self.stop_requested = dict(record)
         self.log('runtime', f'stop requested: mode={record.get("mode")} reason={record.get("reason") or "-"}')
 
     # ---- logging & persistence
@@ -234,7 +224,6 @@ class Runtime:
         stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
         line = f'{stamp} [skills/{source}] {message}\n'
         with self._log_lock:
-            self.logs.append((source, message))
             try:
                 with self.log_file.open('a', encoding='utf-8') as f:
                     f.write(line)
@@ -303,6 +292,8 @@ class Runtime:
             tracker.account = str(record['account'])
         if record.get('session'):
             tracker.session = str(record['session'])
+        if kind in ('session.begin', 'session.end'):
+            tracker.agents.clear()
         if kind == 'session.begin':
             tracker.in_turn = False
             tracker.retired = False
@@ -317,34 +308,29 @@ class Runtime:
             tracker.retired = False
         elif kind == 'turn.end':
             tracker.in_turn = False
+        elif kind == 'agent.begin':
+            tracker.agents.add(str(record.get('call')))
+        elif kind == 'agent.end':
+            tracker.agents.discard(str(record.get('call')))
 
     # ---- hook dispatch
-    def _dispatch_hook(self, hook: HookSpec, event: dict[str, Any] | None = None, *, sync: bool = False) -> Future | None:
-        if hook.serial and not sync:
+    def _dispatch_hook(self, hook: HookSpec, event: dict[str, Any] | None = None) -> None:
+        if hook.serial:
             with self._lock:
                 if hook.name in self._serial_running:
                     self._serial_pending.setdefault(hook.name, []).append((hook, event))
-                    return None
+                    return
                 self._serial_running.add(hook.name)
 
-        if sync:
-            self._execute_hook(hook, event)
-            return None
-
-        future = self._pool.submit(self._execute_hook_async, hook, event)
-        with self._lock:
-            self._in_flight[future] = hook.name
-        future.add_done_callback(self._on_future_done)
-        return future
-
-    def _on_future_done(self, future: Future) -> None:
-        with self._lock:
-            self._in_flight.pop(future, None)
+        self._pool.submit(self._execute_hook_async, hook, event)
 
     def _execute_hook_async(self, hook: HookSpec, event: dict[str, Any] | None) -> None:
+        more = None
         try:
-            self._execute_hook(hook, event)
+            more = self._execute_hook(hook, event)
         finally:
+            if hook.event == 'team.finished' and not self.cancelled.is_set():
+                self.host.answer_finished(event['number'], hook.name, bool(more))
             if hook.serial:
                 next_item = None
                 with self._lock:
@@ -360,16 +346,14 @@ class Runtime:
                         self._serial_running.discard(hook.name)
                 if next_item is not None and not self.cancelled.is_set():
                     next_hook, next_event = next_item
-                    future = self._pool.submit(self._execute_hook_async, next_hook, next_event)
-                    with self._lock:
-                        self._in_flight[future] = next_hook.name
-                    future.add_done_callback(self._on_future_done)
+                    self._pool.submit(self._execute_hook_async, next_hook, next_event)
                 elif next_item is not None:
                     with self._lock:
                         self._serial_pending.pop(hook.name, None)
                         self._serial_running.discard(hook.name)
 
-    def _execute_hook(self, hook: HookSpec, event: dict[str, Any] | None) -> str | None:
+    def _execute_hook(self, hook: HookSpec, event: dict[str, Any] | None) -> Any:
+        """Run a hook; what it returned (None when it did not run, or failed)."""
         with self._lock:
             self._run_seq += 1
             run_id = f'{self._run_seq:04d}-{hook.name}'
@@ -379,22 +363,20 @@ class Runtime:
                 if not hook.predicate(ctx):
                     return
             except Exception as err:
-                self._record_error(hook.name, f'predicate failed: {err}')
                 self.log(hook.name, f'its condition failed, so it did not run: {type(err).__name__}: {err}')
                 return
         started = time.monotonic()
         meta_path = self.run_directory(run_id) / 'run.json'
         status = 'ok'
-        err_text = None
+        err_text = result = None
         try:
-            hook.fn(ctx)
+            result = hook.fn(ctx)
         except Cancelled:
             status = 'cancelled'
             self.log(hook.name, 'cancelled')
         except Exception as err:
             status = 'error'
             err_text = f'{type(err).__name__}: {err}'
-            self._record_error(hook.name, err_text)
             self.log(hook.name, f'failed: {err_text}\n{traceback.format_exc()}')
             self._retry_later(hook)
         finally:
@@ -420,21 +402,19 @@ class Runtime:
                     status=status,
                     error=err_text,
                 )
-                with self._lock:
-                    self.runs.append(meta)
                 meta_path.write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
             except OSError:
                 pass
-        return run_id
+        return result
 
     def _ran_once(self, hook: HookSpec, status: str) -> None:
         """A one-time hook has run: it is fired, unless it failed (then _retry_later decides) or the runtime's
         stop cut it short (then the runtime that takes over fires it again)."""
         with self._lock:
             entry = self.schedule.setdefault(hook.name, {})
-            entry.pop('running', None)
             if status == 'ok':
-                entry['fired'] = True
+                entry['fired'] = True       # (before it is not running any more: `_due` looks without the lock)
+            entry.pop('running', None)
         try:
             self._save_schedule()
         except Exception as err:
@@ -458,14 +438,9 @@ class Runtime:
         except Exception as err:
             self.log(hook.name, f'schedule save failed: {err}')
 
-    def _record_error(self, hook_name: str, message: str) -> None:
-        with self._lock:
-            self.errors.append((hook_name, message))
-
     # ---- single poll & tick
-    def step(self, *, sync: bool = False) -> int:
-        """Process all pending events and due timers once. Returns number of hooks dispatched."""
-        dispatched = 0
+    def step(self) -> None:
+        """Process all pending events and due timers once."""
         now = self.now()
 
         # 1. Poll and process events
@@ -475,10 +450,13 @@ class Runtime:
             if record.get('replay'):
                 continue
             event_name = record.get('event')
+            if event_name == 'host.error' and self._host_errors.get(record.get('source')) != record.get('error'):
+                # A service that the skills cannot reach (the board, the chat, Gitea): said once.
+                self._host_errors[record.get('source')] = record.get('error')
+                self.log('runtime', f'{record.get("source")}: {record.get("error")}')
             for hook in self.hooks:
                 if hook.kind == 'on' and hook.event == event_name:
-                    self._dispatch_hook(hook, record, sync=sync)
-                    dispatched += 1
+                    self._dispatch_hook(hook, record)
 
         # 2. Check `at` and `every` timers
         sched_changed = False
@@ -493,25 +471,23 @@ class Runtime:
                 message = f'{type(err).__name__}: {err}'
                 if self._schedule_errors.get(hook.name) != message:
                     self._schedule_errors[hook.name] = message
-                    self._record_error(hook.name, f'cannot be scheduled: {message}')
                     self.log(hook.name, f'cannot be scheduled, skipping it: {message}')
                 continue
             self._schedule_errors.pop(hook.name, None)
             if due:
                 sched_changed = True
-                self._dispatch_hook(hook, None, sync=sync)
-                dispatched += 1
+                self._dispatch_hook(hook)
 
         if sched_changed:
             self._save_schedule()
-        return dispatched
 
     def _due(self, hook: HookSpec, now: float) -> bool:
         """Whether a timed hook fires now; advances its cursor in the schedule when it does."""
         if hook.kind == 'at':
             target = self._eval_time(hook.when)
             entry = self.schedule.setdefault(hook.name, {'fired': False})
-            if entry.get('fired') or entry.get('running') or now < max(target, float(entry.get('retry_at', 0.0))):
+            # (Whether it runs first: it is fired before it runs no more, `_ran_once`.)
+            if entry.get('running') or entry.get('fired') or now < max(target, float(entry.get('retry_at', 0.0))):
                 return False
             # Fired once it has run (_execute_hook): a runtime that stops while it runs fires it again.
             entry['running'] = True
@@ -530,37 +506,8 @@ class Runtime:
         entry['next'] = next_at + steps * interval
         return True
 
-    def fire(self, hook_name: str, *, event: dict[str, Any] | None = None, sync: bool = True) -> str | None:
-        """Invoke one named active hook directly (useful in tests and manual triggers)."""
-        matches = [h for h in self.hooks if h.name == hook_name]
-        if not matches:
-            known = [h.name for h in self.hooks]
-            raise SkillError(f'unknown active hook {hook_name!r}; active: {", ".join(known)}')
-        hook = matches[0]
-        if sync:
-            return self._execute_hook(hook, event)
-        self._dispatch_hook(hook, event, sync=False)
-        return None
-
-    def wait_idle(self, timeout: float | None = None) -> None:
-        """Wait until all currently dispatched hooks complete."""
-        deadline = None if timeout is None else (time.monotonic() + timeout)
-        while True:
-            with self._lock:
-                futures = list(self._in_flight.keys())
-                pending = any(self._serial_pending.values()) or bool(self._serial_running)
-            if not futures and not pending:
-                return
-            for future in futures:
-                rem = None if deadline is None else max(0.0, deadline - time.monotonic())
-                future.result(timeout=rem)
-            if deadline is not None and time.monotonic() >= deadline:
-                return
-            if not futures:
-                time.sleep(0.01)
-
-    def run_forever(self, *, stop_at_end: bool = True) -> None:
-        """Main loop for production runs; stops cleanly on SIGTERM/SIGINT or at run end."""
+    def run_forever(self) -> None:
+        """Main loop of a run; stops cleanly on SIGTERM/SIGINT or at run end."""
         prev_term = prev_int = None
         if threading.current_thread() is threading.main_thread():
             def _handle_stop(*_):
@@ -573,16 +520,15 @@ class Runtime:
         try:
             while not self.cancelled.is_set():
                 try:
-                    self.step(sync=False)
+                    self.step()
                     failure = None
                 except Exception as err:
                     # A failed poll must not end the run's skills; say so once per distinct failure.
                     message = f'{type(err).__name__}: {err}'
                     if message != failure:
                         failure = message
-                        self._record_error('runtime', message)
                         self.log('runtime', f'step failed, retrying: {message}\n{traceback.format_exc()}')
-                if stop_at_end and self.now() >= self.end:
+                if self.now() >= self.end:
                     self.log('runtime', 'run duration reached; stopping')
                     break
                 self.cancelled.wait(self.run_config.poll)
@@ -599,10 +545,8 @@ class Runtime:
             self.host.shutdown()
         finally:
             self._pool.shutdown(wait=True, cancel_futures=True)
-            # A host whose directory went with it (the in-memory host's) has nothing to keep.
-            if self.directory.is_dir():
-                try:
-                    self.save_state()
-                    self._save_schedule()
-                except (OSError, RunStateError):
-                    pass
+            try:
+                self.save_state()
+                self._save_schedule()
+            except (OSError, RunStateError):
+                pass

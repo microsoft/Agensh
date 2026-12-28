@@ -1,0 +1,3 @@
+**Delivery.** Merge everything the task description needs, and nothing that is not part of it:
+no local temporary files, no scratch files, no credentials. When the task is done, `main` is
+what the user finally receives.

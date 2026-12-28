@@ -1,0 +1,14 @@
+${BENCHMARK} task: ${TASK}
+
+${INSTRUCTION}
+
+- Workspace: your own checkout of the team's repository, which starts as a copy of `${WORKSPACE}`, the task's working
+  directory. Where the task names a file under `${WORKSPACE}`, work on the same path in your checkout. Files over 10 MiB, and
+  a Lean project's packages, are links to the originals there and not in the repository.
+- The task's own directories (`${WORKSPACE}`, and its data elsewhere) are the originals, which the whole team reads: do not
+  write there and do not change the task's inputs, unless it says below that the task is about a live system.
+- Unless it says otherwise below, your commands have the Internet, and `sudo` works without a password. What you install for
+  the whole system is there for the others too, and is not in the grader's container. Do not look for solutions of this task.
+- Wall-clock budget: ${BUDGET}.
+
+${GRADED}

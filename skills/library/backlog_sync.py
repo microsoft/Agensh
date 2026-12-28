@@ -1,7 +1,7 @@
 """The backlog sync: Gitea issues say what is to be done, the board's claims say who is doing it.
 
 A live `CLAIM` that cites an issue as `#<number>` makes its author (the account that holds the claim's slot) an
-assignee of that issue; when the claim expires, the assignment it made is removed. Closed issues keep their
+assignee of that issue; when the claim stands no more, the assignment it made is removed. Closed issues keep their
 assignees, as the record of who did the work. The sync is one-way, the board being the source of truth, and it
 never removes an assignee it did not add.
 
@@ -22,7 +22,7 @@ ISSUE_REFERENCE = re.compile(r'(?<![\w/])#(\d+)\b')
 
 
 def live_claims(entries, workers, now):
-    """{issue number: {worker slot, ...}} for unexpired CLAIM entries by the team's workers (`workers`, slots)."""
+    """{issue number: {worker slot, ...}} for the CLAIM entries that stand, by the team's workers (`workers`, slots)."""
     claims = {}
     for entry in entries or []:
         if entry.get('type') != 'CLAIM' or entry.get('thread_id') not in workers:
@@ -69,7 +69,7 @@ def register_backlog_sync(config: SkillConfig, *, enabled: bool = True, check_ev
         enabled=lambda cfg: bool(cfg.get('backlog_sync_enabled')),
     )
     def _backlog_sync(ctx: SkillContext) -> None:
-        """Sync unexpired board CLAIM #<n> entries to Gitea issue assignees without removing manual ones."""
+        """Sync the board's CLAIM #<n> entries that stand to Gitea issue assignees without removing manual ones."""
         try:
             entries = ctx.board_entries()
         except SkillError as error:
@@ -78,7 +78,7 @@ def register_backlog_sync(config: SkillConfig, *, enabled: bool = True, check_ev
             return
         # The board names a claim's slot; the issue is assigned to the account that holds it now.
         accounts = {worker.name: worker.account for worker in ctx.workers if not worker.retired}
-        now_epoch = time.time() if (ctx.run_config.start_ms > 0) else ctx.now
+        now_epoch = time.time()
         claims = {number: {accounts[slot] for slot in slots}
                   for number, slots in live_claims(entries, set(accounts), now_epoch).items()}
         managed: dict[str, list[str]] = ctx.state.setdefault('backlog_managed', {})
@@ -115,6 +115,7 @@ PROMPTS = {
     'backlog_sync_brief': (
         '**Claims and issues.** A `CLAIM` on the board that cites an issue as `#<n>` (for example '
         '`CLAIM #7: add the --json flag`) assigns that issue to you while the claim lives, so peers can see '
-        'who is on it; renew the claim if you need longer. When it expires, the assignment goes too.\n'
+        'who is on it. When you claim something else or retire, the assignment goes too: name every issue you are on in '
+        'one claim.\n'
     ),
 }

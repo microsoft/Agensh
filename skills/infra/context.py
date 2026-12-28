@@ -12,8 +12,6 @@ import uuid
 from typing import Any, Callable, Iterable
 
 from .host import (
-    INPUT,
-    OUTPUT,
     AgentResult,
     Artifact,
     Cancelled,
@@ -78,11 +76,18 @@ class AgentSession:
         self._closed = False
         self._out: Artifact | None = None
 
-    def ask(self, prompt: str, timeout: float = 600) -> Reply:
+    @property
+    def paths(self) -> dict[str, str]:
+        """The agent's directories: `out`, where it leaves what the skill collects, and one for each input."""
+        return dict(self._conv.paths)
+
+    def ask(self, prompt: str, timeout: float | Callable[[], float] = 600) -> Reply:
+        """One round. A `timeout` given as a function says how many seconds are left whenever it is asked: they may
+        become fewer while the agent is at work."""
         if self._closed:
             raise SkillError('agent session is closed')
         self._ctx.check_cancelled()
-        return self._conv.ask(prompt, float(timeout))
+        return self._conv.ask(prompt, timeout if callable(timeout) else float(timeout))
 
     def collect(self) -> Artifact | None:
         if self._closed:
@@ -161,6 +166,15 @@ class SkillContext:
         return self._runtime.state
 
     @property
+    def request(self) -> str:
+        """What the user asked the team for, with what they told it since (`agensh tell`)."""
+        path = Path(self._runtime.run_config.data) / 'control/task_brief.md'
+        try:
+            return path.read_text(encoding='utf-8').strip()
+        except OSError as error:
+            raise SkillError(f"the run's request cannot be read: {error}") from None
+
+    @property
     def board_id(self) -> str:
         return self._runtime.host.board_id
 
@@ -230,6 +244,11 @@ class SkillContext:
     def chat(self, text: str) -> bool:
         return self._runtime.host.post_chat(str(text))
 
+    def tell(self, text: str) -> None:
+        """Give every worker a message as the user's own (`agensh tell`): it ends the turn a worker is in, and the
+        next one begins with it. A worker that begins later has it in its kickoff."""
+        self._runtime.host.tell(str(text))
+
     def board(
         self,
         text: str,
@@ -253,9 +272,6 @@ class SkillContext:
         name = agent.name if isinstance(agent, AgentHandle) else str(agent)
         return self._runtime.host.interrupt(name)
 
-    def reopen_workers(self) -> list[str]:
-        return list(self._runtime.host.reopen_workers())
-
     def terminate(self, worker: AgentHandle | str, note: str, *, account: str | None = None) -> bool:
         """End a worker's session now and retire its account without a replacement: its slot stays closed for
         the rest of the run. `note` is its RETIRE on the board; `account` (by default the slot's current one) is
@@ -266,6 +282,11 @@ class SkillContext:
         if done:
             self.log(f'{handle.name} (@{account}) terminated: {note}')
         return done
+
+    def reopen_workers(self) -> list[str]:
+        """Bring back the workers that left because they found nothing to do, before the run's last 15 minutes: as many
+        new ones (as `agensh add` adds them), who go on from `main` and the board. Returns their names."""
+        return self._runtime.host.reopen_workers()
 
     def repo_head(self) -> str:
         return self._runtime.host.head()
@@ -297,6 +318,8 @@ class SkillContext:
         separator = '&' if '?' in path else '?'
         for page in range(1, pages + 1):
             code, batch = self.gitea('GET', f'{path}{separator}limit={per_page}&page={page}')
+            if code == 200 and batch is None:
+                batch = []          # what Gitea says of an issue's timeline on a page past its end
             if code != 200 or not isinstance(batch, list):
                 return None
             items.extend(batch)
@@ -332,19 +355,25 @@ class SkillContext:
         return self._runtime.host.mattermost(method.upper(), raw, body, timeout=timeout)
 
     def usage(self) -> dict[str, Any] | None:
-        """Read the egress proxy's live `/usage` snapshot (tokens per worker and totals)."""
+        """The model proxy's live `/usage` snapshot (tokens per worker and totals), in a run whose model calls
+        pass one (a benchmark's); None otherwise."""
         return self._runtime.host.usage()
 
-    def board_entries(self, *, after: int = 0, limit: int | None = None) -> list[dict[str, Any]]:
+    def board_entries(self, *, after: int | None = None, limit: int | None = None) -> list[dict[str, Any]]:
         """Read board entries: the board's current view (the entries it retains, with CLAIM expirations; its
-        newest `limit` when one is given), or with `after` the next ones after that id (at most `limit`, 500 by
-        default). Raises SkillError when the board does not answer."""
+        newest `limit` when one is given), or with `after` the next ones of its whole history after that id,
+        each with its `id` (0 for all of it; at most `limit`, 500 by default). Raises SkillError when the board
+        does not answer."""
         return self._runtime.host.read_board_entries(after=after, limit=limit)
 
-    def request_stop(self, mode: str = 'finalize', reason: str = '') -> dict[str, Any]:
-        """Ask the runner to pause or finalize cleanly, and record the request: the host writes
-        <data>/control/stop.json for the task's runner, which acts on it if it supports stopping early."""
-        record = self._runtime.host.request_stop(mode=mode, reason=reason)
+    def request_stop(self, mode: str = 'finalize', reason: str = '', finished: bool = False) -> dict[str, Any]:
+        """Ask the launcher to end the run cleanly, and record the request: the host writes
+        <data>/control/stop.json, which the run's supervisor acts on. `finalize`: the run has come to its end
+        by a rule of its own (a budget that is spent) and ends as `done`, with its result, as one that reached
+        its time limit does. `pause`: the run ends as `stopped`, as one its user stopped; its result is
+        collected all the same, and the task can be gone on with. `finished`: the team has done what it was asked for,
+        and the run ends once the hooks of `team.finished` have run."""
+        record = self._runtime.host.request_stop(mode=mode, reason=reason, finished=finished)
         self._runtime.note_stop_requested(record)
         return record
 
@@ -372,6 +401,7 @@ class SkillContext:
         return merged
 
     def publish(self, artifact: Artifact, name: str, *, namespace: str | None = None) -> str:
+        """Put an artifact where every worker can read it; returns that directory, to tell the workers."""
         return self._runtime.host.publish(artifact, namespace or self.group, name)
 
     # ---- environments & agents
@@ -391,22 +421,18 @@ class SkillContext:
         record = self._runtime.run_directory(self.run_id) / (label or spec.name)
         return self._runtime.host.open_env(spec, label=label or spec.name, record=record)
 
-    def _prepare_agent_inputs(
-        self, inputs: dict[str, Artifact | None] | None,
-    ) -> tuple[dict[str, Artifact], dict[str, str]]:
-        mounted: dict[str, Artifact] = {}
-        paths: dict[str, str] = {}
-        for key, art in (inputs or {}).items():
-            if art is None:
-                continue
-            target = key if str(key).startswith('/') else f'{INPUT}/{key}'
-            mounted[target] = art
-            paths[key] = target
-        return mounted, paths
+    def _agent_env(self, env: str | Env | None, label: str, env_args: tuple, env_kwargs: dict[str, Any] | None):
+        """The environment an agent works in: one already open, the config's recipe of that name, or (without a
+        name) a plain one of its own."""
+        if isinstance(env, Env):
+            return env
+        if env is None:
+            return EnvSpec(label, agent=True)
+        return self.resolve_env(env, *env_args, **(env_kwargs or {}))
 
     def open_agent(
         self,
-        env: str | Env,
+        env: str | Env | None = None,
         *,
         env_args: tuple = (),
         env_kwargs: dict[str, Any] | None = None,
@@ -414,14 +440,16 @@ class SkillContext:
         seed: Artifact | None = None,
         label: str = 'agent',
     ) -> AgentSession:
+        """Start one of the skill's own agents: a session of the run's harness in an environment, with `inputs`
+        (each in a directory of its name) to read and `seed` as what its output directory starts with."""
         self.check_cancelled()
         release = self._runtime.acquire_agent_slot()
         try:
-            env_or_spec = env if isinstance(env, Env) else self.resolve_env(env, *env_args, **(env_kwargs or {}))
-            mounted, _ = self._prepare_agent_inputs(inputs)
+            env_or_spec = self._agent_env(env, label, env_args, env_kwargs)
+            given = {str(key): art for key, art in (inputs or {}).items() if art is not None}
             record = self._runtime.run_directory(self.run_id) / label
             conv = self._runtime.host.start_agent(
-                env_or_spec, inputs=mounted, seed=seed, label=label, record=record,
+                env_or_spec, inputs=given, seed=seed, label=label, record=record,
             )
             return AgentSession(self, conv, release)
         except BaseException:
@@ -432,24 +460,21 @@ class SkillContext:
         self,
         prompt: str | Callable[[dict[str, str]], str],
         *,
-        env: str | Env = 'lab',
+        env: str | Env | None = None,
         env_args: tuple = (),
         env_kwargs: dict[str, Any] | None = None,
         inputs: dict[str, Artifact | None] | None = None,
         seed: Artifact | None = None,
-        timeout: float = 1800,
+        timeout: float | Callable[[], float] = 1800,
         label: str = 'agent',
     ) -> AgentResult:
-        """Run a single-shot skill agent; collects /skills/out even when the agent times out."""
+        """Run a single-shot skill agent; what it left in its output directory is collected even when it times
+        out. A prompt given as a function is called with the agent's directories (`out`, and each input's)."""
         self.check_cancelled()
-        mounted, input_paths = self._prepare_agent_inputs(inputs)
-        if callable(prompt):
-            text = str(prompt(dict(out=OUTPUT, **input_paths)))
-        else:
-            text = str(prompt)
         with self.open_agent(
-            env, env_args=env_args, env_kwargs=env_kwargs, inputs=mounted, seed=seed, label=label,
+            env, env_args=env_args, env_kwargs=env_kwargs, inputs=inputs, seed=seed, label=label,
         ) as session:
+            text = str(prompt(session.paths)) if callable(prompt) else str(prompt)
             reply = session.ask(text, timeout=timeout)
             out = session.collect()
             return AgentResult(text=reply.text, out=out, ok=reply.ok, error=reply.error, stop=reply.stop)
@@ -491,12 +516,16 @@ def overlay_tree(source: Path, target: Path) -> None:
         elif path.is_dir():
             shutil.rmtree(path)
 
-    for directory, names, files in os.walk(source):
+    def fail(error: OSError) -> None:
+        raise error
+
+    for directory, names, files in os.walk(source, onerror=fail):
         here = Path(directory)
         there = target / here.relative_to(source)
         if there.is_symlink() or (there.exists() and not there.is_dir()):
             clear(there)
         there.mkdir(parents=True, exist_ok=True)
+        shutil.copymode(here, there)
         for name in [*names, *files]:
             item, copy = here / name, there / name
             if item.is_symlink():

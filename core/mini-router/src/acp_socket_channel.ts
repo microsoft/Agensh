@@ -1,5 +1,5 @@
 /**
- * Deliver prompts to the selected harness over the agent container's ACP Unix socket.
+ * Deliver prompts to the worker's harness over its bridge's ACP Unix socket.
  * Each team worker generation opens a fresh conversation after archival. Within a
  * generation, a reconnect (a connection failure or a router restart) reloads it.
  */
@@ -7,10 +7,14 @@ import * as acp from "@agentclientprotocol/sdk";
 import { createConnection, type Socket } from "node:net";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { PromptOptions, PromptResult } from "./dispatcher.ts";
 import type { UEM } from "./uem.ts";
 import { errorMessage, sleep } from "./runtime.ts";
 
 const RECONNECT_BACKOFF_MS: readonly number[] = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
+/** What our adapters say of the agents at work in a session (core/agent/acp_events.py): a turn the harness began
+ *  by itself is the one with the ID `turn`. */
+const AGENTS_NOTIFICATION = "_agensh/agents";
 
 const MISSING_SESSION_RE = new RegExp(
   [
@@ -23,6 +27,9 @@ const MISSING_SESSION_RE = new RegExp(
     "\\brollout\\b.*\\bnot\\s+found\\b",
     "\\bno\\s+rollout\\s+found\\b",
     "\\bdid\\s+not\\s+restore\\s+the\\s+requested\\s+(?:session|thread)\\b",
+    // Copilot: a session it does not know, or whose record was cut short as the session began.
+    "\\bsession\\s+[0-9a-z-]{8,}\\s+(?:not\\s+found|has\\s+no\\s+saved\\s+events)\\b",
+    "\\bsession\\s+file\\s+is\\s+corrupted\\b",
   ].join("|"),
   "i",
 );
@@ -55,6 +62,11 @@ export function isMissingSessionError(err: unknown): boolean {
   return MISSING_SESSION_RE.test(text);
 }
 
+/** The worker's generation ended while its router was connecting to it. */
+class GenerationEndedError extends Error {
+  constructor() { super("the worker's session has ended"); }
+}
+
 /**
  * A prompt that failed after the agent had started on it. Its events must not be
  * replayed (a second kickoff, a repeated request); the channel resumes the turn instead.
@@ -67,9 +79,23 @@ export class PromptInterruptedError extends Error {
   }
 }
 
+/** A prompt whose turn was to end before the agent showed anything of it: its events are delivered again, twice
+ *  rather than never. `sent` says whether it had gone out. */
+export class PromptWithdrawnError extends Error {
+  readonly withdrawn = true;
+
+  constructor(readonly sent: boolean) {
+    super("the turn was to end before the agent had begun on it");
+  }
+}
+
 export interface ACPSocketChannelOptions {
   socketPath: string;
   cwd: string;
+  /** Where the task is recorded as the kickoff gave it, for a session that has to read it again. */
+  taskFile?: string;
+  /** The number of the task's issue, in a run that has the task as one. */
+  taskIssue?: string;
   /** The native session of each worker generation, so a reconnect continues its conversation. */
   sessionStore?: {
     get(turnId: string): Promise<SessionSnapshot>;
@@ -77,7 +103,6 @@ export interface ACPSocketChannelOptions {
     set(turnId: string, sessionId: string, previous: SessionSnapshot): Promise<boolean | void>;
   };
   signal?: AbortSignal;
-  reconnectBackoffMs?: readonly number[];
   onLog?: (level: "info" | "warn" | "error", msg: string, err?: unknown) => void;
 }
 
@@ -93,12 +118,22 @@ export class ACPSocketChannel {
   private turnId: string | null = null;
   private freshContextPending = false;
   private startupProbe = true;
+  private sessionLost = false;
   private promptUpdates = 0;
+  private onUpdate: () => void = () => {};
+  private ownTurn = false;
+  private onOwnTurnEnd: () => void = () => {};
+  /** How many times the session was opened or loaded: what a harness only had in memory is gone with each. */
+  connections = 0;
   private connecting: Promise<void> | null = null;
   private connectAbort: AbortController | null = null;
   private setupAbort: AbortController | null = null;
   private readonly setupMs: number;
+  // How long a cancelled turn may take to end before its connection is closed (the bridge's own limit).
+  private readonly graceMs = Number(process.env.ACP_INTERRUPT_GRACE_SECONDS ?? 60) * 1_000;
   private pendingNotice: string | null = null;
+  // Said with the next events, not with a message from the user: it is about those events.
+  private eventNotice: string | null = null;
   private resumePending = false;
   private promptPrefix: string | null = null;
   private readonly log: (lvl: "info" | "warn" | "error", msg: string, err?: unknown) => void;
@@ -108,23 +143,27 @@ export class ACPSocketChannel {
     if (!Number.isFinite(this.setupMs) || this.setupMs <= 0) {
       throw new Error("ACP_INIT_TIMEOUT_MS must be positive finite milliseconds");
     }
+    if (!Number.isFinite(this.graceMs) || this.graceMs < 0) {
+      throw new Error("ACP_INTERRUPT_GRACE_SECONDS must be a nonnegative number of seconds");
+    }
     this.log = opts.onLog ?? ((lvl, m, e) => {
       console.error(`[acp-socket] ${lvl} ${m}`, e ?? "");
     });
   }
 
-  async prompt(uem: unknown[], deliveryId?: string): Promise<{ stopReason: string }> {
+  async prompt(uem: unknown[], deliveryId?: string, options: PromptOptions = {}): Promise<PromptResult> {
     if (!this.connection || !this.sessionId) {
       await this.connectWithBackoff();
     }
     const events = uem as UEM[];
     let text = renderDelivery(events, deliveryId);
+    if (options.after) text += "\n\n---\n\n" + options.after;
 
-    if (this.pendingNotice) {
-      text = this.pendingNotice + "\n\n---\n\n" + text;
-      this.pendingNotice = null;
-      this.resumePending = false;
-    }
+    const eventNotice = this.eventNotice;
+    if (eventNotice) text = eventNotice + "\n\n---\n\n" + text;
+    this.eventNotice = null;
+    const { notice, restore } = this.takeNotice();
+    if (notice) text = notice + "\n\n---\n\n" + text;
 
     if (this.promptPrefix) {
       // Shared context belongs to this prompt and must not leak into the next turn.
@@ -133,24 +172,56 @@ export class ACPSocketChannel {
     }
 
     try {
-      const result = await this.sendText(text);
+      const result = await this.sendText(text, options);
       this.freshContextPending = false;
       return result;
     } catch (err) {
-      // The board advanced this worker's cursor when it rendered the context of a prompt that never reached
-      // the agent: the retry asks for the whole board again, so no note is lost.
-      if (!(err instanceof PromptInterruptedError)) this.freshContextPending = true;
+      if (!(err instanceof PromptInterruptedError)) {
+        // The board advanced this worker's cursor when it rendered the context of a prompt that never reached
+        // the agent: the retry asks for the whole board again, so no note is lost.
+        this.freshContextPending = true;
+        // Nor did the notices it began with reach the agent: the next prompt carries them.
+        this.eventNotice = eventNotice;
+        restore();
+      }
       throw err;
     }
+  }
+
+  /** The notice for the next prompt, which also resumes an interrupted turn; `restore` when it did not arrive. */
+  private takeNotice(): { notice: string | null; restore: () => void } {
+    const notice = this.pendingNotice, resume = this.resumePending;
+    this.pendingNotice = null;
+    this.resumePending = false;
+    return { notice, restore: () => {
+      if (notice) this.pendingNotice ??= notice;
+      if (resume) this.resumePending = true;
+    } };
   }
 
   setPromptPrefix(prefix: string | null): void {
     this.promptPrefix = prefix;
   }
 
-  /** A notice the next prompt begins with (after a router restart, say). */
+  /** A notice the next events begin with (after a router restart). */
   addNotice(text: string): void {
-    this.pendingNotice = this.pendingNotice ? `${this.pendingNotice}\n\n${text}` : text;
+    this.eventNotice = text;
+  }
+
+  /** The turn the agent was in when the last router stopped is to be resumed. */
+  addInterruptedTurn(): void {
+    this.pendingNotice ??= this.reloadedNotice();
+    this.resumePending = true;
+  }
+
+  private reloadedNotice(): string {
+    return `[system] Previous ACP connection failed. Session was reloaded from disk; ` +
+      `workspace files at ${this.opts.cwd} are unchanged.`;
+  }
+
+  /** Whether the agent is in a turn that its harness began by itself. */
+  inOwnTurn(): boolean {
+    return this.ownTurn;
   }
 
   async preparePrompt(): Promise<void> {
@@ -161,11 +232,29 @@ export class ACPSocketChannel {
     return !this.sessionId || this.freshContextPending;
   }
 
-  async promptText(text: string): Promise<{ stopReason: string }> {
+  async promptText(text: string, options: PromptOptions = {}): Promise<PromptResult> {
     if (!this.connection || !this.sessionId) {
       await this.connectWithBackoff();
     }
-    return this.sendText(text);
+    return this.sendText(text, options);
+  }
+
+  /** Messages that interrupt: their turn goes on with one that was to be resumed. */
+  async promptMessages(text: string, options: PromptOptions = {}): Promise<PromptResult> {
+    if (!this.connection || !this.sessionId) {
+      await this.connectWithBackoff();
+    }
+    const { notice, restore } = this.takeNotice();
+    try {
+      return await this.sendText(notice ? text + "\n\n---\n\n" + notice : text, options);
+    } catch (err) {
+      if (!(err instanceof PromptInterruptedError)) {
+        // The board's context of a prompt before it may be gone with the connection as well.
+        this.freshContextPending = true;
+        restore();
+      }
+      throw err;
+    }
   }
 
   /** An interrupted turn is waiting to be resumed, rather than replayed. */
@@ -174,46 +263,79 @@ export class ACPSocketChannel {
   }
 
   /** Continue an interrupted turn with only the recovery notice. */
-  async resumeInterrupted(): Promise<{ stopReason: string }> {
+  async resumeInterrupted(options: PromptOptions = {}): Promise<PromptResult> {
     if (!this.connection || !this.sessionId) {
       await this.connectWithBackoff();
     }
-    const notice = this.pendingNotice ?? "";
-    this.pendingNotice = null;
-    this.resumePending = false;
+    const { notice, restore } = this.takeNotice();
     try {
-      return await this.sendText(notice + "\n\n---\n\nContinue where you left off.");
+      return await this.sendText((notice ?? "") + "\n\n---\n\nContinue where you left off.", options);
     } catch (err) {
-      if (!this.resumePending) {
-        this.pendingNotice = notice;
-        this.resumePending = true;
-      }
+      restore();
       throw err;
     }
   }
 
-  private async sendText(text: string): Promise<{ stopReason: string }> {
+  /** One prompt and its turn. */
+  private async sendText(text: string, { signal, onBegun, cancelFirst }: PromptOptions): Promise<PromptResult> {
+    if (signal?.aborted) throw new PromptWithdrawnError(false);
+    const connection = this.connection!, sessionId = this.sessionId!;
+    // Our adapters keep what the agent has in the background, since a prompt follows at once.
+    const cancel = () => {
+      connection.cancel({ sessionId, _meta: { agensh: { promptFollows: true } } })
+        .catch((err) => this.log("warn", "session/cancel failed", err));
+    };
+    let grace: NodeJS.Timeout | undefined;
+    const endTurn = () => {
+      cancel();
+      clearTimeout(grace);
+      grace = setTimeout(() => {
+        this.log("warn", `the cancelled turn did not end within ${this.graceMs}ms; closing connection`);
+        this.disconnect();
+      }, this.graceMs);
+    };
+    this.onUpdate = () => {
+      this.onUpdate = () => {};
+      onBegun?.();
+    };
+    // The prompt itself may take its time: a slow model shows nothing for minutes.
+    this.onOwnTurnEnd = () => { if (!signal?.aborted) clearTimeout(grace); };
     try {
       this.promptUpdates = 0;
+      if (cancelFirst) this.ownTurn ? endTurn() : cancel();
+      signal?.addEventListener("abort", endTurn, { once: true });
       // A turn lasts as long as the agent works. Ending one that has gone silent is a harness skill's
       // job (the silence watchdog, skills/library/silence_watchdog.py), done through the bridge.
-      const res = await this.connection!.prompt({
-        sessionId: this.sessionId!,
+      const res = await connection.prompt({
+        sessionId,
         prompt: [{ type: "text", text }],
       });
+      if (signal?.aborted && res.stopReason === "cancelled") {
+        // Our adapters say whether the harness keeps a prompt that was cancelled so early.
+        const kept = (res._meta?.agensh as { kept?: unknown } | undefined)?.kept;
+        if (kept === false || (kept !== true && this.promptUpdates === 0)) throw new PromptWithdrawnError(true);
+        if (this.promptUpdates === 0) return { stopReason: res.stopReason, unseen: true };
+      }
       return { stopReason: res.stopReason };
     } catch (err) {
+      if (err instanceof PromptWithdrawnError) throw err;
       this.log("warn", `prompt failed; closing connection`, err);
       this.disconnect();
+      // Claude Code says only with the first prompt that the session it was to load is not there: the next
+      // connection opens a new one, instead of loading the same one again and again.
+      if (isMissingSessionError(err)) this.sessionLost = true;
       if (this.promptUpdates > 0) {
+        // The turn was to end: the prompt it ended for goes on from it.
+        if (signal?.aborted) return { stopReason: "cancelled" };
         // The agent was already working on this prompt when the connection failed.
-        this.pendingNotice ??=
-          `[system] Previous ACP connection failed. Session was reloaded from disk; ` +
-          `workspace files at ${this.opts.cwd} are unchanged.`;
-        this.resumePending = true;
+        this.addInterruptedTurn();
         throw new PromptInterruptedError(err);
       }
       throw err;
+    } finally {
+      clearTimeout(grace);
+      signal?.removeEventListener("abort", endTurn);
+      this.onUpdate = this.onOwnTurnEnd = () => {};
     }
   }
 
@@ -222,6 +344,7 @@ export class ACPSocketChannel {
     this.setupAbort?.abort();
     this.disconnect();
     this.pendingNotice = null;
+    this.eventNotice = null;
     this.promptPrefix = null;
   }
 
@@ -232,10 +355,14 @@ export class ACPSocketChannel {
     this.socket = null;
     this.connection = null;
     this.sessionId = null;
+    this.ownTurn = false;
   }
 
-  /** The current generation's end (retirement, shutdown), if the bridge recorded one. */
-  async restartRequest(): Promise<{ id: string; reason: string } | null> {
+  /**
+   * The current generation's end (retirement, shutdown), if the bridge recorded one. `moreWork` is the
+   * retiring worker's answer to whether anything is left to do: false closes its slot.
+   */
+  async restartRequest(): Promise<{ id: string; reason: string; moreWork?: boolean } | null> {
     const directory = dirname(this.opts.socketPath);
     if (!this.turnId) {
       if (!this.startupProbe) return null;
@@ -246,7 +373,7 @@ export class ACPSocketChannel {
         this.turnId = current.turn_id;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        this.startupProbe = false;
+        // The bridge has opened no generation yet: asked again at the next look.
         return null;
       }
     }
@@ -255,7 +382,7 @@ export class ACPSocketChannel {
     try {
       const ended = JSON.parse(await readFile(join(directory, turnId + ".end.json"), "utf8"));
       if (ended.turn_id !== turnId) return null;
-      return { id: turnId, reason: ended.reason };
+      return { id: turnId, reason: ended.reason, ...(typeof ended.more_work === "boolean" ? { moreWork: ended.more_work } : {}) };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
@@ -279,11 +406,7 @@ export class ACPSocketChannel {
     else this.opts.signal?.addEventListener("abort", onAbort, { once: true });
     this.connecting = (async () => {
       let lastErr: unknown = null;
-      const backoff = this.opts.reconnectBackoffMs ?? RECONNECT_BACKOFF_MS;
-      if (!backoff.length || backoff.some((ms) => !Number.isFinite(ms) || ms < 0)) {
-        throw new Error("ACP reconnect backoff must contain nonnegative finite delays");
-      }
-      for (let i = 0; i < backoff.length; i++) {
+      for (let i = 0; i < RECONNECT_BACKOFF_MS.length; i++) {
         controller.signal.throwIfAborted();
         try {
           await this.connectOnce(controller.signal);
@@ -291,10 +414,10 @@ export class ACPSocketChannel {
         } catch (e) {
           lastErr = e;
           controller.signal.throwIfAborted();
-          if (i + 1 < backoff.length) {
-            const wait = backoff[i]!;
+          if (i + 1 < RECONNECT_BACKOFF_MS.length) {
+            const wait = RECONNECT_BACKOFF_MS[i]!;
             this.log("warn", `connect attempt ${i + 1} failed; sleeping ${wait}ms`, e);
-            await sleep(wait, controller.signal);
+            await this.waitToReconnect(wait, controller.signal);
           }
         }
       }
@@ -306,6 +429,20 @@ export class ACPSocketChannel {
       this.connecting = null;
       this.opts.signal?.removeEventListener("abort", onAbort);
       if (this.connectAbort === controller) this.connectAbort = null;
+    }
+  }
+
+  /**
+   * The wait before the next attempt. It is given up, and with it the connection, when the generation turns
+   * out to have ended: its end is on record only a while after its connection is closed.
+   */
+  private async waitToReconnect(ms: number, signal: AbortSignal): Promise<void> {
+    for (let left = ms; ; left -= 1_000) {
+      if (this.turnId && await this.restartRequest().catch(() => null)) {
+        throw new GenerationEndedError();
+      }
+      if (left <= 0) return;
+      await sleep(Math.min(left, 1_000), signal);
     }
   }
 
@@ -358,6 +495,7 @@ export class ACPSocketChannel {
       this.socket = null;
       this.connection = null;
       this.sessionId = null;
+      this.ownTurn = false;
     });
     sock.on("error", (e) => {
       this.log("warn", `socket error`, e);
@@ -410,7 +548,13 @@ export class ACPSocketChannel {
 
     const conn = new acp.ClientSideConnection(
       () => clientImpl(() => {
+        // What a turn of the harness's own shows is none of the prompt's that waits behind it.
+        if (this.ownTurn) return;
         this.promptUpdates++;
+        this.onUpdate();
+      }, (ownTurn) => {
+        this.ownTurn = ownTurn;
+        if (!ownTurn) this.onOwnTurnEnd();
       }),
       stream,
     );
@@ -435,7 +579,7 @@ export class ACPSocketChannel {
       signal.throwIfAborted();
       const saved = restore.sessionId;
       let finalId: string | null = null;
-      if (saved && init.agentCapabilities?.loadSession) {
+      if (saved && !this.sessionLost && init.agentCapabilities?.loadSession) {
         try {
           await conn.loadSession({ sessionId: saved, cwd: this.opts.cwd, mcpServers: [] });
           signal.throwIfAborted();
@@ -457,10 +601,12 @@ export class ACPSocketChannel {
         if (!finalId) throw new Error("acp newSession returned no sessionId");
         if (saved || this.resumePending) {
           // The generation continues, but its conversation could not be reloaded.
+          const task = this.opts.taskIssue ? `Gitea issue #${this.opts.taskIssue}`
+            : this.opts.taskFile ? `the kickoff's, recorded in ${this.opts.taskFile}` : "your kickoff message";
           this.pendingNotice =
             `[system] Previous ACP connection failed, and the conversation could not be reloaded: ` +
             `this is a new session. Workspace files at ${this.opts.cwd} are unchanged. Re-read the ` +
-            `task (Gitea issue #1) and your claims on the shared board before you continue.`;
+            `task (${task}) and your claims on the shared board before you continue.`;
         }
         this.freshContextPending = true;
       }
@@ -472,7 +618,9 @@ export class ACPSocketChannel {
         if (stored === false) throw new Error("ACP session changed during setup; reconnect to the stored session");
       }
       this.sessionId = finalId;
+      this.connections += 1;
       this.turnId = turn.turn_id;
+      this.sessionLost = false;
       this.startupProbe = false;
       this.log("info", `connected, sessionId=${finalId.slice(0, 8)}`);
     } catch (e) {
@@ -482,7 +630,7 @@ export class ACPSocketChannel {
   }
 }
 
-function clientImpl(onSessionUpdate: () => void): acp.Client {
+function clientImpl(onSessionUpdate: () => void, onOwnTurn: (going: boolean) => void): acp.Client {
   // Workers run autonomously; prefer ACP's one-time permission grant when offered.
   return {
     async requestPermission(params: acp.RequestPermissionRequest) {
@@ -498,6 +646,10 @@ function clientImpl(onSessionUpdate: () => void): acp.Client {
     },
     async sessionUpdate(_params: unknown) {
       onSessionUpdate();
+    },
+    async extNotification(method: string, params: Record<string, unknown>) {
+      if (method !== AGENTS_NOTIFICATION || !Array.isArray(params.agents)) return;
+      onOwnTurn(params.agents.some((agent) => (agent as { id?: unknown } | null)?.id === "turn"));
     },
   };
 }

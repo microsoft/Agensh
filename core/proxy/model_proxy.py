@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 # The model proxy: a team's workers reach the model gateway (UPSTREAM) only through it.
 # - Credential. The workers' local placeholder key is replaced by the gateway's
-#   (UPSTREAM_AUTH_TOKEN), which never enters a worker's container. Only an absolute path is
+#   (UPSTREAM_AUTH_TOKEN), which never enters the team's container. Where the proxy has a key
+#   of its run (UPSTREAM_CLIENT_KEY), a request is forwarded only when its placeholder key
+#   carries it (`local-proxy-<agent>.<key>`): the proxy is also on a network that reaches the
+#   gateway, and whoever else is there must not call the gateway with the credential it holds.
+#   Only an absolute path is
 #   accepted as a request target, and a redirect is followed only within UPSTREAM's origin, so
 #   the credential is sent to UPSTREAM and nowhere else. Only the endpoints a harness calls are
 #   forwarded (POST to a model endpoint or Messages' token count, GET of the model list); any
@@ -10,7 +14,7 @@
 #   requests carry, declarations of tools that ask a human, and Codex Code Mode defaults;
 #   `metadata` is removed, and Responses reasoning replay too when UPSTREAM_STRIP_REASONING is
 #   set. The output limit of Messages requests can be raised above the client's own cap.
-#   Requests under /raw, where the stack has that route, are forwarded unchanged apart from the
+#   Requests under /raw, where the proxy has that route, are forwarded unchanged apart from the
 #   credential and the encoding asked for (always none, so that every answer can be metered).
 # - Usage ledger. Per-agent token totals (GET /usage, UPSTREAM_USAGE_LOG) and the team's
 #   token budget (UPSTREAM_MAX_MODEL_TOKENS).
@@ -21,7 +25,7 @@
 # time-stamped lines with each stream's timing, so stalls can be timed: Messages calls as
 # "usage", Responses calls as "usage-responses" (their input count includes cached tokens).
 
-import datetime, gzip, http.client, http.server, json, os, re, sys, threading, time, urllib.error, urllib.parse, urllib.request, zlib
+import datetime, gzip, http.client, http.server, json, os, re, secrets, sys, threading, time, urllib.error, urllib.parse, urllib.request, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from code_mode_limits import (
@@ -31,7 +35,8 @@ from code_mode_limits import (
     limit_tool_outputs,
     response_defaults,
 )
-from usage_meter import FINAL_LABEL, UsageLedger, agent_identity, is_model_path, normalize_usage, parse_usage
+from usage_meter import (FINAL_LABEL, UsageLedger, agent_identity, is_model_path, normalize_usage, parse_usage,
+                         proxy_keys, run_secret)
 
 UPSTREAM = os.environ.get("UPSTREAM", "").strip()
 if not UPSTREAM:
@@ -47,6 +52,8 @@ LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "4180"))
 LISTEN_HOST = os.environ.get("LISTEN_HOST", "127.0.0.1")
 UPSTREAM_AUTH_TOKEN = os.environ.get("UPSTREAM_AUTH_TOKEN", "").strip()
 UPSTREAM_AUTH_STYLE = os.environ.get("UPSTREAM_AUTH_STYLE", "bearer").strip().lower()
+# The key of the run this proxy serves: a request without it is not the run's, and is not forwarded.
+CLIENT_KEY = os.environ.get("UPSTREAM_CLIENT_KEY", "").strip()
 UPSTREAM_DISABLED_TOOLS = frozenset(name.strip() for name in os.environ.get("UPSTREAM_DISABLED_TOOLS", "").split(",") if name.strip())
 MAX_OUTPUT_TOKENS = int(os.environ.get('UPSTREAM_MAX_OUTPUT_TOKENS', '0') or '0')
 ANTHROPIC_MODEL = os.environ.get('UPSTREAM_ANTHROPIC_MODEL', '')
@@ -63,18 +70,20 @@ CODE_MODE_OUTPUT_TOKENS = (
 )
 AGENT_HARNESS = os.environ.get('UPSTREAM_AGENT_HARNESS', '')
 RESPONSE_VERBOSITY = os.environ.get('UPSTREAM_RESPONSE_VERBOSITY', '')
+# A Responses request's system prompt goes to the gateway as its first message (system_prompt_first), unless this is set.
+KEEP_INSTRUCTIONS = os.environ.get('UPSTREAM_KEEP_INSTRUCTIONS', '').strip().lower() in ('1', 'true', 'yes')
 STRIP_REASONING = os.environ.get('UPSTREAM_STRIP_REASONING', '').strip().lower() in ('1', 'true', 'yes')
 REQUEST_TIMEOUT_SECONDS = float(os.environ.get('UPSTREAM_REQUEST_TIMEOUT_SECONDS', '600'))
 CONNECT_TIMEOUT_SECONDS = float(os.environ.get('UPSTREAM_CONNECT_TIMEOUT_SECONDS', '15'))
 LEDGER = UsageLedger(os.environ.get('UPSTREAM_USAGE_LOG', '').strip() or None)
 # Team token budget (input + output); 0 means unlimited. At the limit model requests
-# are refused and the team driver pauses the run.
+# are refused, and the token_budget skill ends the run.
 MAX_MODEL_TOKENS = int(os.environ.get('UPSTREAM_MAX_MODEL_TOKENS', '0') or 0)
 # Requests under /raw (for example a project's own experiment code) are forwarded
 # unchanged apart from the credential: no harness rewriting of request or response.
 # They are still metered (as `project` unless they carry a worker label) and budgeted.
 RAW_PREFIX = '/raw'
-# Only a stack with the model route (AGENSH_MODEL_ROUTE) has the /raw routes.
+# Only a proxy started with UPSTREAM_RAW_ROUTES has the /raw routes.
 RAW_ROUTES = os.environ.get('UPSTREAM_RAW_ROUTES', '').strip().lower() in ('1', 'true', 'yes')
 # The final evaluation's own route: also unmodified. While the driver has opened it, its
 # requests are labelled final-evaluation and are outside the token budget (workers are stopped
@@ -93,7 +102,7 @@ SSE_EVENT_BURST = int(os.environ.get("SSE_EVENT_BURST", "500"))
 SSE_EVENT_END = re.compile(rb"\r?\n\r?\n")
 # An event is held until it is complete, up to this size; a larger one is forwarded in pieces.
 SSE_MAX_PENDING = 1 << 20
-# Copilot sends max_tokens=32000 on Anthropic Messages requests whatever it is told,
+# Copilot sends max_tokens=48000 (32000 before) on Anthropic Messages requests whatever it is told,
 # and a long thinking call that reaches it ends the turn with nothing but thinking.
 # When set, raise max_tokens to this value. If the upstream rejects the raised limit
 # with a 400 that names max_tokens, the request is resent with the client's own value.
@@ -299,7 +308,7 @@ def limit_anthropic_tool_outputs(payload, budget):
     changed = False
     notice = "\n[Tool output truncated to the configured byte budget.]"
     def bounded(text, allowance):
-        raw = text.encode('utf-8')
+        raw = text.encode('utf-8', 'replace')       # (half a character, which JSON can hold)
         if len(raw) <= allowance:
             return text
         if allowance <= 0:
@@ -458,6 +467,22 @@ def filter_disabled_tool_guidance(payload, disabled):
     return changed
 
 
+def system_prompt_first(payload):
+    """Put a Responses request's `instructions` at the head of its input, as a developer message: the same text in the
+    same place, for the API has them stand before the input. A gateway may put the field behind the conversation instead,
+    where no cache of prefixes can hold it, and bill the system prompt anew with every call of a session."""
+    text, items = payload.get('instructions'), payload.get('input')
+    if not isinstance(text, str) or not text or payload.get('previous_response_id'):
+        return False
+    if isinstance(items, str):
+        items = [dict(type='message', role='user', content=[dict(type='input_text', text=items)])]
+    if not isinstance(items, list):
+        return False
+    payload['input'] = [dict(type='message', role='developer', content=[dict(type='input_text', text=text)]), *items]
+    del payload['instructions']
+    return True
+
+
 def read_with_timeout(response, timeout_seconds, message='model request idle timeout exceeded'):
     """Read the next upstream chunk with a bounded socket timeout."""
     if timeout_seconds <= 0:
@@ -547,10 +572,11 @@ def _origin(url):
 
 class _SameOriginRedirects(urllib.request.HTTPRedirectHandler):
     """Follow a redirect only within UPSTREAM's origin. urllib repeats the request's headers, the
-    credential among them, to wherever a redirect points; any other redirect is the client's to see."""
+    credential among them, to wherever a redirect points; any other redirect is the client's to see. So is one of
+    a call with a body, which urllib would send on without it."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if _origin(newurl) is None or _origin(newurl) != _origin(UPSTREAM):
+        if req.data is not None or _origin(newurl) is None or _origin(newurl) != _origin(UPSTREAM):
             return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -771,8 +797,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 whole = account_batch(batch, oversized)
                 if transformer is not None:
                     transformed = []
-                    for raw, entire in zip(batch, whole):
-                        transformed.extend(transformer.feed(raw, entire))
+                    for event_bytes, entire in zip(batch, whole):
+                        transformed.extend(transformer.feed(event_bytes, entire))
                     batch = transformed
                 ready += batch if raw else coalesce(batch)
                 emit_ready()
@@ -788,8 +814,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         whole = account_batch(batch)
                         if transformer is not None:
                             transformed = []
-                            for raw, entire in zip(batch, whole):
-                                transformed.extend(transformer.feed(raw, entire))
+                            for event_bytes, entire in zip(batch, whole):
+                                transformed.extend(transformer.feed(event_bytes, entire))
                             batch = transformed
                         ready += batch if raw else coalesce(batch)
                         emit_ready()
@@ -812,7 +838,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 f'first_byte={t["first_byte"]}s duration={t["duration"]}s max_gap={t["max_gap"]}s')
             if metered:
                 normalized = normalize_usage(self.path, call["usage"]) if call["usage"] else None
-                LEDGER.record(agent, self.path, response.status, request_model, normalized)
+                LEDGER.record(agent, self.path, response.status, request_model, normalized, time.monotonic() - sent)
                 if normalized:
                     log(f"[proxy {rid}] USAGE agent={agent} " + json.dumps(normalized, separators=(',', ':')))
             if call.get("api") == "responses" or (not call["id"] and '/responses' in self.path):
@@ -836,7 +862,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not recorded_in_try:
                 if metered:
                     normalized = normalize_usage(self.path, call["usage"]) if call["usage"] else None
-                    LEDGER.record(agent, self.path, response.status, request_model, normalized)
+                    LEDGER.record(agent, self.path, response.status, request_model, normalized, time.monotonic() - sent)
                     if normalized:
                         log(f"[proxy {rid}] USAGE agent={agent} " + json.dumps(normalized, separators=(',', ':')))
                 if call.get("api") == "responses" or (not call["id"] and '/responses' in self.path):
@@ -877,7 +903,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         final = self.path == FINAL_PREFIX or self.path.startswith(FINAL_PREFIX + '/') or self.path.startswith(FINAL_PREFIX + '?')
         raw = final or self.path == RAW_PREFIX or self.path.startswith(RAW_PREFIX + '/') or self.path.startswith(RAW_PREFIX + '?')
         if raw and not RAW_ROUTES:
-            self._refuse(404, 'not_found', 'this stack has no /raw route')
+            self._refuse(404, 'not_found', 'this proxy has no /raw route')
             return
         if raw:
             self.path = self.path[len(FINAL_PREFIX if final else RAW_PREFIX):] or '/'
@@ -888,7 +914,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             log(f"[proxy {rid}] {self.command} {self.path.split('?', 1)[0][:200]!r} refused: not an endpoint this proxy forwards")
             self._refuse(404, 'not_found', 'this proxy forwards model requests only')
             return
-        agent = agent_identity({k.lower(): v for k, v in self.headers.items()})
+        lowered = {k.lower(): v for k, v in self.headers.items()}
+        if CLIENT_KEY and not secrets.compare_digest(run_secret(lowered).encode(), CLIENT_KEY.encode()):
+            log(f"[proxy {rid}] {self.command} {self.path.split('?', 1)[0][:200]!r} refused: not this run's key")
+            self._refuse(401, 'authentication_error', 'this proxy forwards the requests of its own run only')
+            return
+        agent = agent_identity(lowered)
         exempt = final and os.path.exists(FINAL_OPEN_FILE)
         if exempt:
             agent = FINAL_LABEL
@@ -1021,6 +1052,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 if len(keep) != len(items):
                                     d["input"] = keep
                                     mutated = True
+                        if not KEEP_INSTRUCTIONS and message_path.endswith('/responses'):
+                            mutated = system_prompt_first(d) or mutated
                 if raised_from is not None:
                     fallback = json.dumps(d).encode()
                     d["max_tokens"] = raised_limit()
@@ -1041,10 +1074,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         out_headers["Content-Length"] = str(len(body))
         # An answer the proxy can read: it meters, limits and rewrites only what it can decode.
         out_headers["Accept-Encoding"] = "identity"
-        if UPSTREAM_AUTH_TOKEN:
-            # Replace the worker's local credential only when injection is configured.
+        if UPSTREAM_AUTH_TOKEN or any(proxy_keys(lowered)):
+            # A key of this proxy's own is for nobody else, also where the upstream takes none.
             out_headers = {k: v for k, v in out_headers.items()
                            if k.lower() not in ("authorization", "x-api-key", "api-key")}
+        if UPSTREAM_AUTH_TOKEN:
             if UPSTREAM_AUTH_STYLE == "api-key":
                 out_headers["api-key"] = UPSTREAM_AUTH_TOKEN
             elif UPSTREAM_AUTH_STYLE == "x-api-key":
@@ -1134,7 +1168,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if err is not None:
             log(f"[proxy {rid}] {self.command} {self.path} in={len(body)}b({length}CL,{'chunked' if 'chunked' in te else 'plain'}) UA={ua!r} -> BAD: {err} duration={time.monotonic() - sent:.3f}s")
             if metered:
-                LEDGER.record(agent, self.path, 502, request_model, None)
+                LEDGER.record(agent, self.path, 502, request_model, None, time.monotonic() - sent)
             try:
                 self.send_error(502, f"proxy error: {err}")
             except (BrokenPipeError, ConnectionResetError) as disconnected:
@@ -1167,7 +1201,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             headers = dict((key.lower(), value) for key, value in resp_headers)
             usage = parse_usage(self.path, headers.get('content-type', ''), resp_body,
                                 headers.get('content-encoding', '')) if status < 400 else None
-            LEDGER.record(agent, self.path, status, request_model, usage)
+            LEDGER.record(agent, self.path, status, request_model, usage, time.monotonic() - sent)
             if usage:
                 log(f"[proxy {rid}] USAGE agent={agent} " + json.dumps(usage, separators=(',', ':')))
         log(f"[proxy {rid}] {self.command} {self.path} in={len(body)}b({length}CL,{'chunked' if 'chunked' in te else 'plain'}) UA={ua!r} -> {status} out={len(resp_body)}b duration={time.monotonic() - sent:.3f}s")
@@ -1206,7 +1240,35 @@ class ProxyServer(http.server.ThreadingHTTPServer):
             self.shutdown_request(request)
 
 
+def ask(path, body):
+    """Send one request through this proxy, as a harness sends its own, and print how the gateway answered it:
+    the status (none when there was no answer) and what it said to one it refused."""
+    server = ProxyServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = False
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}{path}", data=body.encode() or None, headers={
+        "Content-Type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": f"local-proxy-ask.{CLIENT_KEY}"})
+    status, said = None, ""
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=120) as answer:
+            status = answer.status
+            answer.read()
+    except urllib.error.HTTPError as error:
+        # The proxy's own answer, when it reached no gateway, is a page.
+        status, said = error.code, " ".join(re.sub(r"<[^>]*>", " ", error.read(2000).decode("utf-8", "replace")).split())[:600]
+    except OSError as error:
+        said = str(error)
+    # The proxy has said what it has to say when its requests are done: the answer comes last.
+    server.shutdown()
+    server.server_close()
+    print(json.dumps(dict(status=status, said=said)), flush=True)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--ask"]:
+        # --ask <path> <body>: one request ('' as its body: a GET), and nothing served.
+        ask(*sys.argv[2:4])
+        sys.exit()
     addr = (LISTEN_HOST, LISTEN_PORT)
     auth_note = f" +auth-inject({UPSTREAM_AUTH_STYLE})" if UPSTREAM_AUTH_TOKEN else ""
     log(f"model proxy: listening on http://{addr[0]}:{addr[1]} -> {UPSTREAM}{auth_note}")

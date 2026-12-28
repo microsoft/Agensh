@@ -22,9 +22,9 @@ PLACEHOLDER_RE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}')
 # The skill every run has (skills/library/worker.py): it has no hooks to select.
 ALWAYS_ON = 'worker'
 # What an event hook (config.on) can be triggered by: the bridges' events (core/agent/acp_events.py) and the
-# host's (skills/infra/docker_host.py).
+# host's (skills/infra/native_host.py).
 HOOK_EVENTS = frozenset({'session.begin', 'session.end', 'turn.begin', 'turn.end', 'tool.begin', 'tool.end',
-                         'board.entry', 'chat.message', 'repo.push', 'host.error'})
+                         'board.entry', 'chat.message', 'repo.push', 'host.error', 'team.finished'})
 # A skill's text may leave parts to the task: when a skill gives a text with `parts='WORKER'`, each
 # ${WORKER_<NAME>} in it is the prompt worker/<name> (tasks/<task>/prompts/worker/<name>.txt), and so on for
 # its group. Only the texts that declare a group have parts; a part may name parts of its group in turn.
@@ -34,79 +34,67 @@ PART_DEPTH = 8
 OLD_ROLE_PART_RE = re.compile(r'\$\{ROLE_[A-Z0-9_]+\}')
 WORKER_TEXTS = ('agents', 'kickoff')
 ENV_KEY_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
-PROFILE_SUFFIX_RE = re.compile(r'^[a-z0-9][a-z0-9-]*$')
-VALID_HARNESSES = frozenset({'copilot', 'pi', 'codex', 'claude'})
-VALID_MODES = frozenset({'single-node'})
-VALID_AUTH_STYLES = frozenset({'bearer', 'api-key', 'x-api-key'})
-VALID_COPILOT_PROVIDERS = frozenset({'openai', 'anthropic'})
-VALID_NETWORKS = frozenset({'offline', 'open', 'allowlist', 'auto'})
+WORKER_RE = re.compile(r'^worker[1-9][0-9]*$')
+CODEX_KEY_RE = re.compile(r'^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$')
+VALID_HARNESSES = frozenset({'claude', 'codex', 'copilot', 'pi'})
 VALID_EVENT_CONTEXTS = frozenset({'summary', 'inline'})
-VALID_LIFECYCLE_PHASES = frozenset({'prepare', 'sync', 'export', 'evaluate'})
+VALID_HARNESS_TOOLS = frozenset({'all', 'reduced'})
+VALID_DIRECT_MESSAGES = frozenset({'interrupt', 'show'})
+VALID_REPLACE_RETIRED = frozenset({'more_work', 'always'})
 
-# The fields of `config.setup(...)` / `config.for_task(task, ...)` that every task has, and the environment
-# variable each becomes: a task's launch scripts write them into a run's profile, where
-# core/agent/harness_config.py and the stack generator (core/tools/gen_compose_prod.py) read them.
-# A task's pack declares the fields of its own launch scripts with `config.setup_key(...)`.
-SETUP_ENV_MAP: dict[str, str] = {
-    # Run & task selection
-    'tasks': 'TASKS',
-    'hours': 'HOURS',
-    'mode': 'MODE',
-    'profile_suffix': 'PROFILE_SUFFIX',
-    'port_base': 'PORT_BASE',
-    'subnet_octet': 'SUBNET_OCTET',
-    'skip_eval': 'SKIP_EVAL',
-    # Team, and how its workers' wakes are spaced (core/common/wake_schedule.py)
-    'workers': 'WORKERS',
+# The fields of `config.setup(...)` / `config.for_task(task, ...)` that every task has: what a run of the
+# task's team starts with unless the launcher is told otherwise (its flags outrank them). The ones a worker's
+# processes read are given to them as the environment variable named here (core/agent/harness_config.py, the
+# router); the others are the launcher's own. A task's pack declares the fields of its own runner with
+# `config.setup_key(...)`.
+SETUP_ENV_MAP: dict[str, str | None] = {
+    # The run and its team; how its workers' wakes are spaced (core/common/wake_schedule.py)
+    'hours': None,
+    'workers': None,
     'wake_schedule': 'AGENSH_WAKE_SCHEDULE',
-    # Harness, model, limits, provider flags
+    # What the team sets for its workers' harness (a field left out is the harness's own). The harness itself
+    # is the one the team is launched from; a benchmark's runner takes its own from `harness` and
+    # `harness_version`, for the image it builds.
     'harness': 'AGENT_HARNESS',
-    'harness_version': 'HARNESS_VERSION',
-    'harness_config': 'HARNESS_CONFIG',
+    'harness_version': None,
     'model': 'LLM_MODEL',
+    # The workers that run another model than the team's, by their names in the team: {'worker1': '<model>'}
+    'agent_models': None,
     'reasoning_effort': 'REASONING_EFFORT',
     'prompt_tokens': 'PROMPT_TOKENS',
     'output_tokens': 'OUTPUT_TOKENS',
     'tool_output_bytes': 'TOOL_OUTPUT_BYTES',
     'compact_fraction': 'COMPACT_FRACTION',
-    'code_mode_output_tokens': 'CODE_MODE_OUTPUT_TOKENS',
-    'upstream_auth_style': 'UPSTREAM_AUTH_STYLE',
-    'upstream_anthropic_model': 'UPSTREAM_ANTHROPIC_MODEL',
-    'messages_max_tokens': 'MESSAGES_MAX_TOKENS',
-    'copilot_provider_type': 'COPILOT_PROVIDER_TYPE',
-    'copilot_provider_wire_model': 'COPILOT_PROVIDER_WIRE_MODEL',
-    'copilot_effort_flag': 'COPILOT_EFFORT_FLAG',
-    'copilot_no_remote_flag_enabled': 'COPILOT_NO_REMOTE_FLAG_ENABLED',
-    'agent_disable_web_search': 'AGENT_DISABLE_WEB_SEARCH',
-    'agent_explicit_model': 'AGENT_EXPLICIT_MODEL',
-    'agent_shutdown_archive_ignored': 'AGENT_SHUTDOWN_ARCHIVE_IGNORED',
-    # Images
-    'agent_image_tag': 'AGENT_IMAGE_TAG',
-    'mini_router_image': 'MINI_ROUTER_IMAGE',
-    'board_image': 'BOARD_IMAGE',
-    'bootstrap_image': 'BOOTSTRAP_IMAGE',
-    'secret_service_image': 'SECRET_SERVICE_IMAGE',
+    # More of Codex's configuration for the workers' sessions, by its dotted keys: {'agents.enabled': False}
+    'codex_config': 'AGENT_CODEX_CONFIG',
+    'disable_web_search': 'AGENT_DISABLE_WEB_SEARCH',
+    # The harness's own tools in a worker's session: `all` of them, its sub-agents too, as the user has them; or
+    # the `reduced` set a benchmark's results are measured with, which a pack that says nothing has.
+    'harness_tools': 'AGENT_HARNESS_TOOLS',
+    # What a peer's direct message, and a post in the channel that mentions the worker with `@`, do to its turn:
+    # `interrupt` ends it, and the next one begins with the message; with `show`, which a pack that says nothing has,
+    # a direct message is put into the result of the worker's next call of a team tool, and a post waits for the
+    # turn's end.
+    'direct_messages': 'DIRECT_MESSAGES',
+    # Whether the workers can change and delete notes on the shared context board (core/board-service)
+    'board_edits': 'BOARD_EDITS',
+    # Which worker that retires is replaced, before the run's last 15 minutes (core/secret-service/identities.py): one
+    # that names more work to do (`more_work`, which a pack that says nothing has), or every one (`always`), but for a
+    # replacement that retires within so many seconds of its kickoff (0: that one too).
+    'replace_retired': 'REPLACE_RETIRED',
+    'quick_retirement_seconds': 'QUICK_RETIREMENT_SECONDS',
     # Skill selection
-    'skills': 'SKILLS',
-    'disable_skills': 'SKILL_DISABLE',
-    # Task-neutral network, metering, coordination & lifecycle setup
-    'network': 'AGENSH_NETWORK',
-    'allow_domains': 'AGENSH_ALLOW_DOMAINS',
-    'max_model_tokens': 'AGENSH_MAX_MODEL_TOKENS',
-    'agent_models': 'AGENSH_AGENT_MODELS',
-    'human': 'AGENSH_HUMAN',
-    'event_context': 'AGENSH_EVENT_CONTEXT',
-    'ci_gate': 'AGENSH_CI_GATE',
-    'required_checks': 'AGENSH_REQUIRED_CHECKS',
-    'labels': 'AGENSH_LABELS',
-    'model_route': 'AGENSH_MODEL_ROUTE',
-    'evaluate_with_services': 'AGENSH_EVALUATE_WITH_SERVICES',
-    'worker_memory': 'WORKER_MEMORY',
-    'worker_cpus': 'WORKER_CPUS',
-    'board_id': 'BOARD_ID',
-    'channel': 'CHANNEL_NAME',
-    'import_history': 'AGENSH_IMPORT_HISTORY',
-    'extra_mounts': 'AGENSH_EXTRA_MOUNTS',
+    'skills': None,
+    'disable_skills': None,
+    # The title of the task's issue (${TASK} in it is the task's id). With one, the launcher opens issue #1 of the
+    # team's repository with the request in it before any worker is woken, and the role says that it is the task.
+    'task_issue': None,
+    # Coordination: what a Gitea event carries (summary or inline), the task channel's name, the commit
+    # statuses a pull request needs before it merges, and a token budget for a run behind the model proxy
+    'event_context': 'EVENT_CONTEXT',
+    'channel': None,
+    'required_checks': None,
+    'max_model_tokens': None,
 }
 VALID_SETUP_KEYS = frozenset(SETUP_ENV_MAP.keys()) | {'extra_env'}
 # The kinds of a task's own setup field: single-line text, a whole number from 0 or from 1, or true/false (1/0).
@@ -121,8 +109,8 @@ class SetupKey:
     kind: str = 'text'
 
 
-def _parse_hours(value: Any) -> str:
-    """Normalize `hours` (number in hours, or duration string like '6h', '90m') to a clean hours string."""
+def _parse_hours(value: Any) -> float:
+    """Normalize `hours` (number in hours, or duration string like '6h', '90m') to a number of hours."""
     if isinstance(value, bool):
         raise SkillError(f'setup hours must be a positive number or duration string, got {value!r}')
     if isinstance(value, (int, float)):
@@ -143,14 +131,11 @@ def _parse_hours(value: Any) -> str:
         raise SkillError(f'setup hours must be a positive number or duration string, got {value!r}')
     if num <= 0:
         raise SkillError(f'setup hours must be > 0, got {value!r}')
-    if float(num).is_integer():
-        return str(int(num))
-    return f'{num:g}'
+    return float(num)
 
 
 def _wake_schedule_text(value: Any) -> str:
-    """A wake schedule as the runners read it from a profile (30:-60,3:61-), after core/common/wake_schedule.py
-    has checked it."""
+    """A wake schedule in its one-line form (30:-60,3:61-), after core/common/wake_schedule.py has checked it."""
     spec = importlib.util.spec_from_file_location('agensh_wake_schedule', ROOT / 'core/common/wake_schedule.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -208,54 +193,42 @@ def _normalize_setup_fields(fields: dict[str, Any], own: dict[str, SetupKey] | N
                 if not isinstance(val, str) or not val.strip() or '\n' in val or '\r' in val:
                     raise SkillError(f'setup {key} must be a non-empty single-line string, got {val!r}')
                 out[key] = val.strip()
-        elif key == 'tasks':
-            out[key] = _validate_str_list('tasks', val)
         elif key == 'wake_schedule':
             out[key] = _wake_schedule_text(val)
         elif key == 'hours':
             out[key] = _parse_hours(val)
-        elif key == 'mode':
-            if val not in VALID_MODES:
-                raise SkillError(f'setup mode must be one of {sorted(VALID_MODES)}, got {val!r}')
-            out[key] = val
-        elif key == 'profile_suffix':
-            if not isinstance(val, str):
-                raise SkillError(f'setup profile_suffix must be a string, got {val!r}')
-            if val and not PROFILE_SUFFIX_RE.fullmatch(val):
-                raise SkillError(f'setup profile_suffix must match [a-z0-9][a-z0-9-]*, got {val!r}')
-            out[key] = val
         elif key == 'harness':
             if val not in VALID_HARNESSES:
                 raise SkillError(f'setup harness must be one of {sorted(VALID_HARNESSES)}, got {val!r}')
             out[key] = val
-        elif key in ('workers', 'prompt_tokens', 'output_tokens', 'tool_output_bytes', 'port_base'):
+        elif key in ('workers', 'prompt_tokens', 'output_tokens', 'tool_output_bytes'):
             out[key] = _validate_int(key, val, minimum=1)
-        elif key in ('code_mode_output_tokens', 'messages_max_tokens', 'max_model_tokens'):
+        elif key in ('max_model_tokens', 'quick_retirement_seconds'):
             out[key] = _validate_int(key, val, minimum=0)
-        elif key == 'subnet_octet':
-            if isinstance(val, bool) or not isinstance(val, int) or not (0 <= val <= 255):
-                raise SkillError(f'setup subnet_octet must be an integer in 0..255, got {val!r}')
-            out[key] = val
         elif key == 'compact_fraction':
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 < float(val) < 1.0):
                 raise SkillError(f'setup compact_fraction must be a float in (0, 1), got {val!r}')
             out[key] = float(val)
-        elif key in ('skip_eval', 'copilot_no_remote_flag_enabled',
-                     'agent_disable_web_search', 'agent_explicit_model', 'agent_shutdown_archive_ignored',
-                     'ci_gate', 'model_route', 'evaluate_with_services', 'import_history'):
+        elif key in ('disable_web_search', 'board_edits'):
             if not isinstance(val, bool):
                 raise SkillError(f'setup {key} must be a boolean, got {val!r}')
             out[key] = val
-        elif key == 'network':
-            if not isinstance(val, str) or val.strip().lower() not in VALID_NETWORKS:
-                raise SkillError(f'setup network must be one of {sorted(VALID_NETWORKS)}, got {val!r}')
-            out[key] = val.strip().lower()
+        elif key == 'harness_tools':
+            if val not in VALID_HARNESS_TOOLS:
+                raise SkillError(f'setup harness_tools must be one of {sorted(VALID_HARNESS_TOOLS)}, got {val!r}')
+            out[key] = val
+        elif key == 'direct_messages':
+            if val not in VALID_DIRECT_MESSAGES:
+                raise SkillError(f'setup direct_messages must be one of {sorted(VALID_DIRECT_MESSAGES)}, got {val!r}')
+            out[key] = val
+        elif key == 'replace_retired':
+            if val not in VALID_REPLACE_RETIRED:
+                raise SkillError(f'setup replace_retired must be one of {sorted(VALID_REPLACE_RETIRED)}, got {val!r}')
+            out[key] = val
         elif key == 'event_context':
             if not isinstance(val, str) or val.strip().lower() not in VALID_EVENT_CONTEXTS:
                 raise SkillError(f'setup event_context must be one of {sorted(VALID_EVENT_CONTEXTS)}, got {val!r}')
             out[key] = val.strip().lower()
-        elif key in ('allow_domains', 'labels'):
-            out[key] = _validate_str_list(key, val, allow_empty=True)
         elif key == 'required_checks':
             if isinstance(val, str):
                 out[key] = [item.strip() for item in val.split(';') if item.strip()]
@@ -268,46 +241,6 @@ def _normalize_setup_fields(fields: dict[str, Any], own: dict[str, SetupKey] | N
                 out[key] = items
             else:
                 raise SkillError(f'setup {key} must be a semicolon-delimited string or list of strings, got {val!r}')
-        elif key == 'agent_models':
-            if isinstance(val, dict):
-                cleaned_models: dict[str, str] = {}
-                for k, v in val.items():
-                    key_str = str(k).strip()
-                    val_str = str(v).strip()
-                    if not key_str or not val_str or ',' in key_str or '=' in key_str or '\n' in val_str:
-                        raise SkillError(f'setup agent_models entry {k!r}={v!r} is invalid')
-                    cleaned_models[key_str] = val_str
-                out[key] = cleaned_models
-            elif isinstance(val, str):
-                out[key] = val.strip()
-            else:
-                raise SkillError(f'setup agent_models must be a dict or string, got {val!r}')
-        elif key == 'extra_mounts':
-            if isinstance(val, str):
-                out[key] = [item.strip() for item in val.split(',') if item.strip()]
-            elif isinstance(val, (list, tuple)):
-                out[key] = [str(item).strip() for item in val if str(item).strip()]
-            else:
-                raise SkillError(f'setup extra_mounts must be a string or list of mount specs, got {val!r}')
-        elif key == 'worker_cpus':
-            if isinstance(val, bool):
-                raise SkillError(f'setup worker_cpus must be a positive number or "auto", got {val!r}')
-            if isinstance(val, (int, float)):
-                if float(val) <= 0:
-                    raise SkillError(f'setup worker_cpus must be > 0, got {val!r}')
-                out[key] = str(val)
-            elif isinstance(val, str) and (val.strip() == 'auto' or _positive_number(val)):
-                out[key] = val.strip()
-            else:
-                raise SkillError(f'setup worker_cpus must be a positive number or "auto", got {val!r}')
-        elif key == 'upstream_auth_style':
-            if not isinstance(val, str) or val.strip().lower() not in VALID_AUTH_STYLES:
-                raise SkillError(f'setup upstream_auth_style must be one of {sorted(VALID_AUTH_STYLES)}, got {val!r}')
-            out[key] = val.strip().lower()
-        elif key == 'copilot_provider_type':
-            if not isinstance(val, str) or val.strip().lower() not in VALID_COPILOT_PROVIDERS:
-                raise SkillError(f'setup copilot_provider_type must be one of {sorted(VALID_COPILOT_PROVIDERS)}, got {val!r}')
-            out[key] = val.strip().lower()
         elif key == 'skills':
             if isinstance(val, str) and val.strip().lower() in ('none', 'off', 'false'):
                 out[key] = []
@@ -315,6 +248,20 @@ def _normalize_setup_fields(fields: dict[str, Any], own: dict[str, SetupKey] | N
                 out[key] = _validate_str_list('skills', val, allow_empty=True)
         elif key == 'disable_skills':
             out[key] = _validate_str_list('disable_skills', val, allow_empty=True)
+        elif key == 'agent_models':
+            if not isinstance(val, dict) or not all(
+                    isinstance(name, str) and WORKER_RE.fullmatch(name) and isinstance(model, str) and model.strip()
+                    and not re.search(r'[\r\n,]', model) for name, model in val.items()):
+                raise SkillError('setup agent_models must be a dict of workers and their models '
+                                 f"({{'worker1': '<model>'}}), got {val!r}")
+            out[key] = {name: model.strip() for name, model in val.items()}
+        elif key == 'codex_config':
+            if not isinstance(val, dict) or not all(
+                    isinstance(name, str) and CODEX_KEY_RE.fullmatch(name) and isinstance(value, (bool, int, float, str))
+                    for name, value in val.items()):
+                raise SkillError('setup codex_config must be a dict of dotted configuration keys and their values '
+                                 f"({{'agents.enabled': False}}), got {val!r}")
+            out[key] = dict(val)
         elif key == 'extra_env':
             if not isinstance(val, dict):
                 raise SkillError(f'setup extra_env must be a dict[str, str], got {type(val).__name__}')
@@ -329,10 +276,6 @@ def _normalize_setup_fields(fields: dict[str, Any], own: dict[str, SetupKey] | N
                     raise SkillError(f'setup extra_env[{env_key!r}] must not contain newlines')
                 cleaned[env_key] = text_val
             out[key] = cleaned
-        elif key == 'harness_config':
-            if not isinstance(val, (str, Path)) or not str(val).strip():
-                raise SkillError(f'setup harness_config must be a non-empty path, got {val!r}')
-            out[key] = str(val).strip()
         else:
             if not isinstance(val, str) or not val.strip() or '\n' in val or '\r' in val:
                 raise SkillError(f'setup {key} must be a non-empty single-line string, got {val!r}')
@@ -341,7 +284,7 @@ def _normalize_setup_fields(fields: dict[str, Any], own: dict[str, SetupKey] | N
 
 
 def _setup_to_env(resolved: dict[str, Any], own: dict[str, SetupKey] | None = None) -> dict[str, str]:
-    """Convert normalized setup values into shell/dotenv environment strings."""
+    """The setup values that the team's processes read from their environment, as environment strings."""
     env: dict[str, str] = {}
     extra = resolved.get('extra_env')
     if isinstance(extra, dict):
@@ -353,36 +296,10 @@ def _setup_to_env(resolved: dict[str, Any], own: dict[str, SetupKey] | None = No
             env[spec.variable] = ('1' if val else '0') if spec.kind == 'flag' else str(val)
     for key, env_name in SETUP_ENV_MAP.items():
         val = resolved.get(key)
-        if val is None:
+        if val is None or env_name is None:
             continue
-        if key == 'tasks':
-            env[env_name] = ' '.join(val)
-        elif key == 'skills':
-            env[env_name] = 'none' if not val else ' '.join(val)
-        elif key == 'disable_skills':
-            # Empty too: a task's for_task(disable_skills=[]) clears the run-wide list.
-            env[env_name] = ' '.join(val)
-        elif key in ('skip_eval', 'ci_gate', 'model_route', 'evaluate_with_services', 'import_history'):
-            env[env_name] = '1' if val else '0'
-        elif key in ('copilot_no_remote_flag_enabled', 'agent_disable_web_search',
-                     'agent_explicit_model', 'agent_shutdown_archive_ignored'):
-            env[env_name] = 'true' if val else 'false'
-        elif key in ('allow_domains', 'labels'):
-            env[env_name] = ','.join(val)
-        elif key == 'required_checks':
-            env[env_name] = ';'.join(val)
-        elif key == 'agent_models':
-            if isinstance(val, dict):
-                env[env_name] = ','.join(f'{k}={v}' for k, v in val.items())
-            else:
-                env[env_name] = str(val)
-        elif key == 'extra_mounts':
-            env[env_name] = ','.join(val)
-        elif key == 'agent_image_tag':
-            env[env_name] = str(val)
-            env.setdefault('TAG', str(val))
-        else:
-            env[env_name] = str(val)
+        env[env_name] = ('true' if val else 'false') if isinstance(val, bool) else \
+            json.dumps(val) if isinstance(val, dict) else str(val)
     return env
 
 
@@ -511,14 +428,6 @@ def check_override_value(value: Any, template: Any) -> Any:
     return value
 
 
-def _positive_number(text: str) -> bool:
-    try:
-        number = float(text)
-    except ValueError:
-        return False
-    return math.isfinite(number) and number > 0
-
-
 def parse_param_string(spec: str) -> dict[str, str]:
     """Parse comma-or-space-separated key=value overrides (respecting JSON brackets/quotes)."""
     if not spec or not spec.strip():
@@ -536,6 +445,7 @@ def parse_param_string(spec: str) -> dict[str, str]:
     current = []
     depth = 0
     quote = None
+    escaped = False
 
     def add(token: str) -> None:
         if '=' not in token:
@@ -550,11 +460,13 @@ def parse_param_string(spec: str) -> dict[str, str]:
     for ch in stripped:
         if quote:
             current.append(ch)
-            if ch == quote:
+            if ch == quote and not escaped:
                 quote = None
+            escaped = ch == '\\' and depth > 0 and not escaped
             continue
-        if ch in ('"', "'") and (not current or current[-1] == '='):
-            # A quote opens a value only where the value starts: the apostrophe of don't is a letter.
+        if (ch in ('"', "'") and (not current or current[-1] == '=')) or (ch == '"' and depth):
+            # A quote opens a value only where the value starts (the apostrophe of don't is a letter), or a text in a
+            # JSON list or object, whose brackets are none of the list's.
             quote = ch
             current.append(ch)
         elif ch in ('[', '{'):
@@ -595,6 +507,7 @@ class HookSpec:
     until: Any = None
     event: str | None = None
     predicate: Callable | None = None
+    within: Any = None
     serial: bool = False
     enabled: bool | Callable[['SkillConfig'], bool] = True
     group: str | None = None
@@ -644,10 +557,11 @@ class SkillConfig:
         # the task, whoever's version of the text is used.
         self._prompt_defaults: dict[str, str] = {}
         self._prompt_parts: dict[str, str] = {}
+        # The prompts whose text is another's in a run with some setup (prompt_variant).
+        self._prompt_variants: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self._prompt_transforms: dict[str, list[Callable]] = {}
         self._briefs: list[BriefSpec] = []
         self.hooks: list[HookSpec] = []
-        self.lifecycle_hooks: dict[str, list[Callable]] = {}
         self.state_defaults: dict[str, Any] = {}
         self.envs: dict[str, Callable] = {}
         self._enabled_filter: set[str] | None = None
@@ -656,6 +570,8 @@ class SkillConfig:
         self._setup: dict[str, Any] = {}
         self._task_setup: dict[str, dict[str, Any]] = {}
         self._setup_keys: dict[str, SetupKey] = {}
+        # The run's task, by the id for_task() knows it by: what resolve_setup() is of when no task is named.
+        self.task: str | None = None
 
     # ---- task / run / harness / team setup
     def setup_key(self, name: str, variable: str, kind: str = 'text') -> 'SkillConfig':
@@ -671,16 +587,11 @@ class SkillConfig:
         self._setup_keys[name] = SetupKey(variable, kind)
         return self
 
-    def setup_variables(self) -> list[str]:
-        """Every environment variable `setup()` can set: the ones all tasks have and the task's own."""
-        return [*SETUP_ENV_MAP.values(), *(spec.variable for spec in self._setup_keys.values())]
-
     def setup(self, **kwargs: Any) -> 'SkillConfig':
-        """Configure run-wide task, team, harness, model, image, and skill defaults.
+        """Configure run-wide task, team, harness, model and skill defaults.
 
-        Unspecified fields (or values set to None) defer to core/agent/config/harness.json and
-        script defaults. Caller environment variables and CLI flags still outrank values
-        configured here.
+        A field left out (or set to None) is the launcher's default, or for a harness setting the harness's
+        own. The launcher's flags outrank what is configured here.
         """
         normalized = _normalize_setup_fields(kwargs, self._setup_keys)
         for key, val in normalized.items():
@@ -700,13 +611,6 @@ class SkillConfig:
             raise SkillError(f'for_task task_id must be a non-empty string, got {task_id!r}')
         key_id = task_id.strip()
         normalized = _normalize_setup_fields(kwargs, self._setup_keys)
-        if 'tasks' in normalized:
-            raise SkillError('for_task() cannot override tasks; set tasks in config.setup(tasks=...)')
-        # They name every task's profile: a task with its own would be generated under one name
-        # and run under another.
-        for key in ('profile_suffix', 'mode'):
-            if key in normalized:
-                raise SkillError(f'for_task() cannot override {key}; set it in config.setup({key}=...)')
         bucket = self._task_setup.setdefault(key_id, {})
         for key, val in normalized.items():
             if key == 'extra_env' and isinstance(val, dict) and isinstance(bucket.get('extra_env'), dict):
@@ -721,6 +625,7 @@ class SkillConfig:
 
     def resolve_setup(self, task: str | None = None) -> dict[str, Any]:
         """Return merged setup settings (base + optional per-task override)."""
+        task = task or self.task
         resolved = dict(self._setup)
         if 'extra_env' in resolved and isinstance(resolved['extra_env'], dict):
             resolved['extra_env'] = dict(resolved['extra_env'])
@@ -736,14 +641,8 @@ class SkillConfig:
         return resolved
 
     def setup_env(self, task: str | None = None) -> dict[str, str]:
-        """Render resolved setup settings as environment variables."""
+        """The resolved setup settings that the team's processes read from their environment."""
         return _setup_to_env(self.resolve_setup(task), self._setup_keys)
-
-    def task_setup_env(self, task: str) -> dict[str, str]:
-        """Render only the task-specific overrides for `task` as environment variables."""
-        if task not in self._task_setup:
-            return {}
-        return _setup_to_env(self._task_setup[task], self._setup_keys)
 
     def add_prompt_dir(self, directory: str | Path) -> None:
         path = Path(directory)
@@ -780,8 +679,8 @@ class SkillConfig:
             self._explicit_params.add(key)
 
     def select_hooks(self, *, enabled: list[str] | None = None, disabled: list[str] | None = None) -> None:
-        """Restrict active hooks/groups by name (e.g. from SKILLS env var or run.json). The worker skill has no
-        hooks and is in every run: naming it selects nothing more, and it cannot be disabled."""
+        """Restrict active hooks/groups by name (e.g. from the launcher's --skills or run.json). The worker
+        skill has no hooks and is in every run: naming it selects nothing more, and it cannot be disabled."""
         known = {h.name for h in self.hooks} | {h.group for h in self.hooks if h.group}
         if disabled and ALWAYS_ON in disabled:
             raise SkillError(f'the {ALWAYS_ON} skill cannot be disabled: every worker\'s session begins with it')
@@ -831,6 +730,9 @@ class SkillConfig:
         text that leaves parts to the task must find them (the old role parts are refused). Call after the
         parameters, the skill selection and the prompt directories are final."""
         for directory in self.prompt_dirs:
+            if not directory.is_dir():
+                # Passed over, the run would use the skills' own texts in the place of the task's without a word.
+                raise SkillError(f'the prompt directory {directory} is not there')
             if (directory / 'role').is_dir():
                 raise SkillError(f"{directory / 'role'}: the role's parts are prompts worker/<name> now "
                                  f"({directory / 'worker'}/<name>.txt, ${{WORKER_<NAME>}})")
@@ -897,6 +799,12 @@ class SkillConfig:
         for name, text in texts.items():
             self.prompt_default(name, text, parts=(parts or {}).get(name))
 
+    def prompt_variant(self, name: str, variant: str, **setup: Any) -> None:
+        """In a run whose setup has these values, the prompt `name` has the text of the prompt `variant`: what a text
+        says is then true under either setting, whoever changes it. For a value a test of it may stand (`bool`: any
+        that is set)."""
+        self._prompt_variants.setdefault(name, []).append((variant, setup))
+
     def has_prompt(self, name: str) -> bool:
         """Whether the config, the task's prompt directories or a skill has a prompt of this name."""
         try:
@@ -928,7 +836,7 @@ class SkillConfig:
         when: bool | Callable[['SkillConfig'], bool] = True,
         name: str | None = None,
     ) -> Any:
-        """Register a section rendered into ${SKILL_BRIEFS} in the workers' AGENTS.md."""
+        """Register a section rendered into ${SKILL_BRIEFS} in the workers' role."""
         if source is not None:
             self._briefs.append(BriefSpec(source=source, when=when, name=name))
             return source
@@ -942,6 +850,13 @@ class SkillConfig:
         return decorator
 
     def _raw_prompt(self, name: str) -> str | Callable:
+        # A text that was given in the place of the pack's stands under every setting.
+        variants = () if self._given(name) else self._prompt_variants.get(name, ())
+        setup = self.resolve_setup() if variants else {}
+        for variant, wanted in variants:
+            if all(value(setup.get(key)) if callable(value) else setup.get(key) == value for key, value in wanted.items()):
+                name = variant
+                break
         if name in self._prompts:
             return self._prompts[name]
         candidates = [name] if name.endswith(('.txt', '.md')) else [f'{name}.txt', f'{name}.md']
@@ -1037,14 +952,14 @@ class SkillConfig:
     def worker_texts(self) -> dict[str, str]:
         """What a worker's session begins with, as the run's skills give it: the role (`agents`, with the task's
         parts in it), which the session gets as its instructions, and the kickoff (`kickoff`), its first
-        message; both with the values only a worker or the runner has left as ${...}. Raises when the
+        message; both with the values only a worker or the launcher has left as ${...}. Raises when the
         configuration has not got them: it needs the worker skill (register_worker)."""
         missing = [name for name in WORKER_TEXTS if not self.has_prompt(name)]
         if missing:
             raise SkillError(f'the skill config gives the workers no {" and no ".join(missing)}: it needs the worker '
                              'skill (register_worker(config), skills/library/worker.py)')
         texts = {name: self.render_prompt(name, partial=True) for name in WORKER_TEXTS}
-        # As the worker's entrypoint checks the role (core/agent/entrypoint.sh): no part of the task's, or one
+        # As a worker's setup checks the role (core/agent/worker_setup.py): no part of the task's, or one
         # named the old way, may be left in it, from the role or from a part of it.
         left = sorted(set(re.findall(r'\$\{(?:WORKER|ROLE)_[A-Z0-9_]*\}', texts['agents'])))
         if left:
@@ -1068,9 +983,9 @@ class SkillConfig:
 
     def export_prompts(self, out_dir: str | Path) -> dict[str, Path]:
         """Export to out_dir what the workers' sessions begin with (worker_texts): briefs.md, the worker's
-        role (prompts/agents.md, which core/agent/entrypoint.sh reads) and the kickoff (prompts/kickoff.txt,
-        for the runner), and the task's briefs (benchmark_brief.txt, task_brief.txt) when the config changes
-        them. The runner does this once, before any worker starts. Raises, writing nothing, when the
+        role (prompts/agents.md, which core/agent/worker_setup.py reads) and the kickoff (prompts/kickoff.txt,
+        for the launcher), and the task's briefs (benchmark_brief.txt, task_brief.txt) when the config changes
+        them. The launcher does this once, before any worker starts. Raises, writing nothing, when the
         configuration has no role or kickoff. Each file is replaced whole, so a worker that starts meanwhile
         never reads half of one."""
         texts = self.worker_texts()
@@ -1094,7 +1009,11 @@ class SkillConfig:
     def _brief_changed(self, name: str) -> bool:
         """Whether the config changes a task brief: inline, by a transform, or in a prompt directory the task's
         own were not (a run's, a derived config's)."""
-        if name in self._prompts or name in self._prompt_transforms or '*' in self._prompt_transforms:
+        return self._given(name) or name in self._prompt_transforms or '*' in self._prompt_transforms
+
+    def _given(self, name: str) -> bool:
+        """Whether a prompt's text is not the pack's own: it was given inline, or in a directory the pack did not bring."""
+        if name in self._prompts:
             return True
         for directory in self.prompt_dirs:
             if any((directory / f'{name}{suffix}').is_file() for suffix in ('.txt', '.md')):
@@ -1170,12 +1089,19 @@ class SkillConfig:
         group: str | None = None,
         serial: bool = False,
         enabled: bool | Callable[['SkillConfig'], bool] = True,
+        within: float | str | Callable[['SkillConfig'], float] | None = None,
         description: str = '',
     ) -> Callable:
         """Register an event-driven hook (session.begin, session.end, turn.begin, turn.end, tool.begin, tool.end,
-        board.entry, chat.message, repo.push, host.error)."""
+        board.entry, chat.message, repo.push, host.error, team.finished).
+
+        `team.finished`: every worker has retired, or those that are left are idle, and the run would end. It ends once the
+        hook has run, or `within` (a duration) has passed; a hook that returns True has given the team more to do, and the
+        run goes on. With `final` in the event the goal was closed: the run ends whatever the hook returns."""
         if event not in HOOK_EVENTS:
             raise SkillError(f'no event {event!r} for a hook; the events are {", ".join(sorted(HOOK_EVENTS))}')
+        if (event == 'team.finished') != (within is not None):
+            raise SkillError('a hook of team.finished, and no other, says how long the end of the run waits for it (within)')
 
         def decorator(fn: Callable) -> Callable:
             return self._register_hook(HookSpec(
@@ -1184,6 +1110,7 @@ class SkillConfig:
                 fn=fn,
                 event=event,
                 predicate=when,
+                within=within,
                 serial=serial,
                 enabled=enabled,
                 group=group,
@@ -1192,34 +1119,10 @@ class SkillConfig:
 
         return decorator
 
-    # ---- lifecycle hooks (prepare / sync / export / evaluate)
-    def lifecycle(self, phase: str) -> Callable:
-        """Register a task lifecycle hook for `prepare`, `sync`, `export`, or `evaluate`."""
-        key = str(phase).strip().lower()
-        if key not in VALID_LIFECYCLE_PHASES:
-            raise SkillError(f'unknown lifecycle phase {phase!r}; valid: {", ".join(sorted(VALID_LIFECYCLE_PHASES))}')
-
-        def decorator(fn: Callable) -> Callable:
-            self.lifecycle_hooks.setdefault(key, []).append(fn)
-            return fn
-
-        return decorator
-
-    def run_lifecycle(self, phase: str, context: dict[str, Any] | None = None) -> list[Any]:
-        """Run registered lifecycle hooks for `phase` in registration order."""
-        key = str(phase).strip().lower()
-        if key not in VALID_LIFECYCLE_PHASES:
-            raise SkillError(f'unknown lifecycle phase {phase!r}; valid: {", ".join(sorted(VALID_LIFECYCLE_PHASES))}')
-        handlers = self.lifecycle_hooks.get(key) or []
-        results = []
-        ctx = dict(context or {})
-        for fn in handlers:
-            results.append(fn(self, ctx))
-        return results
-
     # ---- environments
     def env(self, name: str) -> Callable:
-        """Register an environment recipe: fn(host, *args, **kwargs) -> EnvSpec."""
+        """Register an environment recipe: fn(host, *args, **kwargs) -> EnvSpec. An environment is a directory
+        of its own on this system, where a skill runs commands or one of its own agents works."""
         def decorator(fn: Callable) -> Callable:
             self.envs[name] = fn
             return fn
@@ -1227,7 +1130,7 @@ class SkillConfig:
         return decorator
 
     def describe(self) -> dict[str, Any]:
-        """Return a summary of params, active hooks, prompts, lifecycle hooks, and environments."""
+        """Return a summary of params, active hooks, prompts and environments."""
         active = self.active_hooks()
         summary = dict(
             name=self.name,
@@ -1236,7 +1139,6 @@ class SkillConfig:
                     for k, spec in self._param_specs.items()},
             hooks=[dict(name=h.name, group=h.group, kind=h.kind, event=h.event, serial=h.serial,
                         description=h.description) for h in active],
-            lifecycle={phase: [fn.__name__ for fn in fns] for phase, fns in sorted(self.lifecycle_hooks.items())},
             prompts=sorted(self._prompts.keys() | self._prompt_defaults.keys()),  # the skills' texts and its own
             envs=sorted(self.envs.keys()),
         )

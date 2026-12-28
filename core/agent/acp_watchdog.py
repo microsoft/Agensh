@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import stat
 from pathlib import Path
 import select
 import threading
@@ -29,8 +30,14 @@ class CopilotFailureWatch:
         self.on_failure = on_failure
         self.stopped = threading.Event()
         # A resumed child must not react to a previous child's failure log.
-        self.positions = {p: (p.stat().st_ino, p.stat().st_size, b'')
-                          for p in self.directory.glob('*.log') if p.is_file()}
+        self.positions = {}
+        for path in self.directory.glob('*.log'):
+            try:
+                found = path.stat()
+            except OSError:
+                continue  # gone since it was listed, or not to be read: no log to go on from
+            if stat.S_ISREG(found.st_mode):
+                self.positions[path] = (found.st_ino, found.st_size, b'')
         self.fd = None
         self.thread = None
 

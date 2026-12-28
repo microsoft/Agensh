@@ -1,0 +1,16 @@
+# Ten Terminal-Bench-Science tasks at the pinned dataset ref (70 tasks; resolved 2026-12-18 through Harbor's
+# registry). A run configuration's `tasks` picks some of them.
+datasets:
+  - name: terminal-bench-science/terminal-bench-science
+    ref: sha256:91531bf50016a7c64f6cc60794a17c64c6b2c14858a8ae0de39ca16f2abd611a
+    task_names:
+      - terminal-bench-science/cmb-cross-inference
+      - terminal-bench-science/small-area-equivalence
+      - terminal-bench-science/tess-transit-vetting
+      - terminal-bench-science/gen-turan-paths
+      - terminal-bench-science/supraglacial-lake-classification
+      - terminal-bench-science/nanoindentation-property-extraction
+      - terminal-bench-science/symbolic-regression
+      - terminal-bench-science/finite-free-stam
+      - terminal-bench-science/onsager-ising-lean
+      - terminal-bench-science/localized-sspd-solver

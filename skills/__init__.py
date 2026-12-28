@@ -1,12 +1,12 @@
-"""Agensh skills: the task-agnostic infrastructure (skills/infra/: the configuration API, runtime and hosts)
-and the skills built on it (skills/library/, one per file with its own texts: the worker's role and
-kickoff, deadline reminders, publish nudge, watchdogs, independent testers, backlog sync, token budget,
-issue guard, progress digest, CI gate, peer review, adaptive team size) that a task's skill pack
-(tasks/<task>/skill_pack.py) uses."""
+"""Agensh organization skills: the task-agnostic infrastructure (skills/infra/: the configuration API, the
+runtime and its hosts) and the skills built on it (skills/library/, one per file with its own texts: the
+worker's role, kickoff and finish question, the adaptive team size, deadline reminders, publish nudge,
+watchdogs, backlog sync, token budget, progress digest, peer review, CI gate, issue guard, tester) that a
+skill pack uses (agensh/skill/skill_pack.py, tasks/<task>/skill_pack.py)."""
 
 from .infra.config import SkillConfig, hours, load_config_file, minutes, parse_duration, seconds
 from .infra.context import AgentHandle, AgentSession, SkillContext
-from .infra.docker_host import DockerHost, clean as clean_docker
+from .infra.native_host import NativeHost
 from .infra.host import (
     INPUT,
     OUTPUT,
@@ -48,18 +48,17 @@ __all__ = [
     'Artifact',
     'Cancelled',
     'Conversation',
-    'DockerHost',
     'Env',
     'EnvSpec',
     'Host',
     'HostFailure',
+    'NativeHost',
     'Reply',
     'RunConfig',
     'Runtime',
     'SkillConfig',
     'SkillContext',
     'SkillError',
-    'clean_docker',
     'hours',
     'load_config_file',
     'minutes',

@@ -14,4 +14,4 @@ Keep cases small and bounded. The system supplies the runner, captures stdout,
 stderr, exit status and produced files from the reference, and compares the
 implementation automatically. The reference executable is run on the complete
 suite twice, to check that its results repeat: each pass must finish within 80
-seconds and each case within 10 seconds, using 4 CPUs and 8 GiB of shared memory.
+seconds and each case within 10 seconds, on the CPUs and memory the team works with too.

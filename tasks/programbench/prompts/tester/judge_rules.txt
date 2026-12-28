@@ -7,5 +7,5 @@
   black box, and never read or decompile it.
 - The reference executable is run on the complete suite twice, to check that
   its results repeat: each pass must finish within 80 seconds and each case
-  within 10 seconds, using 4 CPUs and 8 GiB of shared memory. If it does not,
+  within 10 seconds, on the CPUs and memory the team works with too. If it does not,
   remove the slowest cases that add the least.

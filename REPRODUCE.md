@@ -1,5 +1,14 @@
 # Reproducing Agensh Experiments
 
+> **Version used for reproduction:** Agensh 1.5, tag [`v1.5`](https://github.com/microsoft/Agensh/tree/v1.5), commit
+> [`b1b4a11e67d5dae759240b56c2babbbbf1344f73`](https://github.com/microsoft/Agensh/commit/b1b4a11e67d5dae759240b56c2babbbbf1344f73).
+> This guide is for that version: later ones do not have all of its scripts and settings. Check it out first:
+>
+> ```bash
+> git clone --branch v1.5 https://github.com/microsoft/Agensh
+> cd Agensh
+> ```
+
 This single document provides complete, self-contained instructions to reproduce
 the **ProgramBench** and **DeepSWE-Hard** experiments with
 Agensh teams of any size. A one-agent run is a team of one on the same stack as a
@@ -947,7 +956,7 @@ uv run agensh-deepswe prepare  --run-dir /absolute/path/to/.deepswe/runs/deepswe
   their inference started (a stack that did not come up), you can replace exactly
   those team sizes from a new planned & prepared run directory with
   `uv run agensh-deepswe campaign --run-dir NEW_RUN --recover-from ORIGINAL_RUN`
-  (see [tasks/deepswe/README.md](tasks/deepswe/README.md#campaigns)).
+  (see [tasks/deepswe/README.md](https://github.com/microsoft/Agensh/blob/v1.5/tasks/deepswe/README.md#campaigns)).
 
 ### 4.4 Steering DeepSWE via Skills & Options
 
@@ -1156,7 +1165,7 @@ leave `worker_memory_mb` out instead.
   access. The edge proxy that publishes Gitea and Mattermost on the host listens
   on `127.0.0.1` only, unless the profile sets `EDGE_BIND` or, in ProgramBench,
   `PBENCH_PUBLIC_PORT` (a further Gitea port on every interface; see
-  [core/docker/README.md](core/docker/README.md)).
+  [core/docker/README.md](https://github.com/microsoft/Agensh/blob/v1.5/core/docker/README.md)).
 - **Resource limits**: ProgramBench's and DeepSWE's stacks run in `pbench.slice`
   (80% host RAM, no swap, `TasksMax >= 120000`). ProgramBench caps each worker at
   64 GiB and each router at 8 GiB. DeepSWE preserves each pinned task's per-worker

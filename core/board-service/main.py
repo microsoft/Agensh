@@ -1,12 +1,12 @@
-# Serve shared context over HTTP, persisting every admitted gist in MySQL.
+# Serve shared context over HTTP, persisting every admitted gist in the task's SQLite database.
 # Turn-start snapshots and MCP notices share delivery cursors; the recent board
 # is an in-memory view, while grep searches the complete persisted history.
 
 from __future__ import annotations
 
 import asyncio
+import collections
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -15,18 +15,21 @@ import stat
 import time
 from contextlib import AsyncExitStack
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
-import aiomysql
 from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from shared_lessons import SharedLessons, VALID_TYPES
+from shared_lessons import DELETED, MAX_CONTENT_CHARS, SharedLessons, VALID_TYPES
+from store import Store
 from verifier import verify_note
 import unfold as unfold_mod
 import gquery
 
-MYSQL_DSN = os.environ["MYSQL_DSN"]
+# The task's database: its gists are the task's shared context, kept from one run of the task to the next.
+DB_PATH = os.environ["AGENSH_DB_PATH"]
+LISTEN_HOST = os.environ.get("BOARD_LISTEN_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("BOARD_LISTEN_PORT", "8660"))
 _MEMBERS_ENV = os.environ.get("BOARD_MEMBERS_JSON", "").strip()
 BOARD_MEMBERS: Dict[str, set] = {}
@@ -40,49 +43,54 @@ if _MEMBERS_ENV:
 SYSTEM_AGENTS = set(filter(None, os.environ.get('SYSTEM_AGENTS', '').split(',')))
 # A notice names its own kind, shown to the agent; these are the board's and the chat's own.
 SYSTEM_EVENT_KIND = re.compile(r'[a-z][a-z0-9_]{0,31}')
-RESERVED_EVENT_KINDS = ('dm', 'post', 'group', 'post_edited', 'post_deleted', 'run_phase', 'group_message_history')
+RESERVED_EVENT_KINDS = ('dm', 'post', 'group', 'post_edited', 'post_deleted', 'run_phase', 'group_message_history',
+                        'user_message', 'message_not_read')
 
 BOARD_OPERATOR = os.environ.get("BOARD_OPERATOR", "harness")
+# What the run's own side shows with every request (the workers' MCP servers, their routers and bridges have
+# it from the launcher). The board listens on this host, where every user of the host can connect: without
+# it, anybody there could write a note in a worker's name, read a worker's messages or retire it. Not set
+# (a board started by hand), nothing is asked for.
+BOARD_TOKEN = os.environ.get("BOARD_TOKEN", "")
 
 _GREP_DEFAULT_LIMIT = int(os.environ.get("BOARD_GREP_DEFAULT_LIMIT", "500"))
 _GREP_MAX_LIMIT = int(os.environ.get("BOARD_GREP_MAX_LIMIT", "500"))
 _GREP_MAX_TERMS = int(os.environ.get("BOARD_GREP_MAX_TERMS", "50"))
 
-CLAIM_TTL_SECONDS = float(os.environ.get("BOARD_CLAIM_TTL_SECONDS", "3600"))
+# A CLAIM is shown for as long as its author holds its slot and has not claimed something else. With this set, as in the runs
+# of Agensh 1.5 (an hour), it is shown for so long, and an author's several beside each other.
+CLAIM_TTL_SECONDS = float(os.environ["BOARD_CLAIM_TTL_SECONDS"]) if os.environ.get("BOARD_CLAIM_TTL_SECONDS") else None
+# When this run of the task began (the launcher sets it): what the board holds from before is the task's history.
+RUN_START_MS = float(os.environ.get("BOARD_RUN_START_MS") or 0)
+
+# Whether the agents may change and delete notes (the run's pack says so: skills/infra/config.py, `board_edits`).
+BOARD_EDITS = os.environ.get("BOARD_EDITS") == "true"
+# The notes as they are now: not what was changed since, nor what was deleted, which the table keeps.
+STANDING = ("type <> 'DELETED' AND NOT EXISTS "
+            "(SELECT 1 FROM board_gists AS later WHERE later.replaces = board_gists.id)")
 
 PENDING_LEASE_SECONDS = 30.0
-
-
-def _parse_dsn(dsn: str) -> Dict[str, Any]:
-    body = dsn.split("://", 1)[1] if "://" in dsn else dsn
-    auth, _, tail = body.partition("@")
-    user, _, password = auth.partition(":")
-    host_port, _, db = tail.partition("/")
-    host, _, port = host_port.partition(":")
-    return {
-        "user": user,
-        "password": password or "",
-        "host": host or "127.0.0.1",
-        "port": int(port) if port else 3306,
-        "db": db,
-        "autocommit": True,
-    }
+UNSHOWN_WAIT_SECONDS = 5.0
+SHOWN_KEPT = 500
 
 
 class State:
     # Recent render state and long details are rebuilt from the database at startup.
     def __init__(self) -> None:
-        self.pool: Optional[aiomysql.Pool] = None
+        self.store: Optional[Store] = None
         self.boards: Dict[str, SharedLessons] = {}
         self.details: Dict[str, Dict[int, str]] = {}
         self.write_locks: Dict[str, asyncio.Lock] = {}
         self.run_phases: Dict[str, Dict[str, Any]] = {}
+        # What each agent was shown in tool results lately: when, the events, and its cursors before (/unshown).
+        self.shown: Dict[str, Deque[Tuple[float, List[int], Dict[str, int]]]] = {}
 
     def board(self, board_id: str) -> SharedLessons:
         b = self.boards.get(board_id)
         if b is None:
             b = SharedLessons(
                 task_id=board_id,
+                editable=BOARD_EDITS,
             )
             self.boards[board_id] = b
         return b
@@ -106,24 +114,30 @@ class State:
         return snaps, at
 
     async def hydrate(self) -> None:
-        # Replay admission rules so patch replacement and failure status survive restarts.
-        async with self.pool.acquire() as conn:
-            async with conn.cursor(aiomysql.DictCursor) as cur:
-                await cur.execute(
-                    "SELECT id, board_id, thread_id, type, content, "
-                    "ts_epoch, expires_at, delegation_id, detail "
-                    "FROM board_gists ORDER BY id"
-                )
-                rows = await cur.fetchall()
+        # Replay admission rules so that the replacement of summaries and their failure status survive restarts,
+        # and a new run of an old task starts with the context its earlier runs left.
+        rows = self.store.rows(
+            "SELECT id, board_id, thread_id, type, content, "
+            "ts_epoch, expires_at, delegation_id, detail, replaces, changed_by, changed_at "
+            "FROM board_gists ORDER BY id"
+        )
+        numbered = {int(r["id"]): r for r in rows}
         earliest: Dict[str, float] = {}
+        begun = False
         for r in rows:
             b = self.board(r["board_id"])
             gid = int(r["id"])
+            if not begun and float(r["ts_epoch"]) * 1000 >= RUN_START_MS:
+                # From here on the notes are this run's (the board was started again within it): none of them
+                # is a revision of what a holder of the same slot wrote in an earlier run.
+                begun = True
+                for earlier in self.boards.values():
+                    earlier.new_run()
             _bts = float(r["ts_epoch"])
             _bid = r["board_id"]
             if _bts < earliest.get(_bid, float("inf")):
                 earliest[_bid] = _bts
-            detail = r.get("detail")
+            detail = r["detail"]
             if detail:
                 self.details.setdefault(r["board_id"], {})[gid] = detail
             entry = {
@@ -131,15 +145,27 @@ class State:
                 "thread_id": r["thread_id"],
                 "type": r["type"],
                 "content": r["content"],
-                "delegation_id": r.get("delegation_id"),
+                "delegation_id": r["delegation_id"],
                 "_expires_at": (float(r["expires_at"]) if r["expires_at"] is not None else None),
                 "_label": f"G{gid}",
                 "_has_detail": bool(detail),
             }
-            b._admit(entry)
-            if _is_run_phase(entry):
+            if entry["type"] == "CLAIM" and entry["ts"] * 1000 < RUN_START_MS:
+                # A claim of an earlier run of the task: the session that made it is gone, and nobody is on
+                # what it names. It is history (a search finds it), not a peer's current target.
+                entry["_expires_at"] = min(entry["_expires_at"] or entry["ts"], entry["ts"])
+            if r["replaces"] is not None:
+                entry.update(_changed_by=r["changed_by"], _changed_ts=r["changed_at"])
+                b._change(_version(numbered[int(r["replaces"])]), entry)
+            else:
+                b._admit(entry)
+            # A phase pinned in an earlier run of the task (its deadline reminders) is history, not this run's.
+            if _is_run_phase(entry) and entry["ts"] * 1000 >= RUN_START_MS:
                 self.run_phases[r["board_id"]] = entry
 
+        if not begun:
+            for earlier in self.boards.values():
+                earlier.new_run()
         for bid, ts0 in earliest.items():
             b = self.boards.get(bid)
             if b is not None:
@@ -151,13 +177,30 @@ STATE = State()
 
 class NoteIn(BaseModel):
     thread_id: str = Field(..., description="Agent identity, e.g. 'pbench-worker3'")
-    type: str = Field(..., description="A note (FACT/OBSERVED/FAIL/CLAIM/PATCH_SUMMARY/SUGGESTION) or a worker lifecycle event")
+    type: str = Field(..., description="A note (FACT/OBSERVED/FAIL/CLAIM/UPDATE_SUMMARY/SUGGESTION) or a worker lifecycle event")
     turn_id: Optional[str] = Field(None, max_length=96)
     content: str
     delegation_id: Optional[str] = Field(None, max_length=128)
     ttl_seconds: Optional[float] = None
     # Kept in memory for the run and relayed to the skills whole: bounded well inside their 16 MiB.
     detail: Optional[str] = Field(None, max_length=1 << 20)
+    # With a RETIRE: whether the worker can name work that no peer has claimed. False closes its slot
+    # (nobody takes its place); True or nothing leaves that to the identity service, which replaces it.
+    more_work: Optional[bool] = None
+
+
+class EditIn(BaseModel):
+    thread_id: str
+    label: str
+    content: Optional[str] = None
+    type: Optional[str] = None
+    detail: Optional[str] = Field(None, max_length=1 << 20)
+
+
+class DeleteIn(BaseModel):
+    thread_id: str
+    labels: List[str] = Field(..., min_length=1, max_length=unfold_mod.MAX_UNFOLD_LABELS)
+    reason: Optional[str] = None
 
 
 class SystemEventIn(BaseModel):
@@ -167,6 +210,10 @@ class SystemEventIn(BaseModel):
     summary: str
     # raw.prompt: the notice is the agent's next prompt, alone and as written, never shown mid-turn.
     raw: Dict[str, Any] = Field(default_factory=dict)
+
+
+class MemberIn(BaseModel):
+    agent: str = Field(..., pattern=r'^[A-Za-z0-9._-]{1,64}$')
 
 
 class NoteOut(BaseModel):
@@ -181,29 +228,22 @@ def _same_secret(given: str, expected: str) -> bool:
     return secrets.compare_digest(given.encode(), expected.encode())
 
 
-def _system_auth(x_internal_auth: str) -> None:
+def _is_system(x_internal_auth: str) -> bool:
+    """Whether the request carries the harness's secret."""
     auth = os.environ.get('SECRET_SERVICE_INTERNAL_AUTH')
-    if not auth or not _same_secret(x_internal_auth, auth):
+    return bool(auth) and _same_secret(x_internal_auth or '', auth)
+
+
+def _system_auth(x_internal_auth: str) -> None:
+    if not _is_system(x_internal_auth):
         raise HTTPException(status_code=401, detail='system authentication required')
 
 
-def _operator_auth(request: Request, x_internal_auth: str) -> None:
-    """The operator identity belongs to the harness alone. Its skills hold the internal secret (they
-    reach the board through the relay in the identity service's container), and a caller inside
-    this container is the host's operator. Workers have neither."""
-    client = request.client.host if request.client else ''
-    try:
-        local = ipaddress.ip_address(client).is_loopback
-    except ValueError:
-        local = False
-    if not local:
-        _system_auth(x_internal_auth)
-
-
-def _authorize(agent: str, board_id: str, request: Request, x_internal_auth: str = '') -> None:
-    # A member's identity is the caller's word within the private service network; the operator's is not.
+def _authorize(agent: str, board_id: str, x_internal_auth: str = '') -> None:
+    # Among the run's own callers (who have its token: _run_only) a member's identity is the caller's word:
+    # the workers are not kept from one another. The operator's is the harness's alone, which has the secret.
     if agent == BOARD_OPERATOR:
-        _operator_auth(request, x_internal_auth)
+        _system_auth(x_internal_auth)
         return
     if not BOARD_MEMBERS:
         return
@@ -218,27 +258,70 @@ def _authorize(agent: str, board_id: str, request: Request, x_internal_auth: str
 
 
 async def _persist_gist(board_id: str, entry: Dict[str, Any],
-                        detail: Optional[str] = None) -> int:
-    # Persist a new row even when the recent view replaces an older patch summary.
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "INSERT INTO board_gists "
-                "(board_id, thread_id, type, content, ts_epoch, expires_at, "
-                " delegation_id, detail) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-                (
-                    board_id,
-                    entry["thread_id"],
-                    entry["type"],
-                    entry["content"],
-                    entry["ts"],
-                    entry.get("_expires_at"),
-                    entry.get("delegation_id"),
-                    detail,
-                ),
-            )
-            return int(cur.lastrowid)
+                        detail: Optional[str] = None, replaces: Optional[int] = None) -> int:
+    # Persist a new row even when the recent view replaces an older update summary.
+    cur = STATE.store.execute(
+        "INSERT INTO board_gists "
+        "(board_id, thread_id, type, content, ts_epoch, expires_at, "
+        " delegation_id, detail, replaces, changed_by, changed_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            board_id,
+            entry["thread_id"],
+            entry["type"],
+            entry["content"],
+            entry["ts"],
+            entry.get("_expires_at"),
+            entry.get("delegation_id"),
+            detail,
+            replaces,
+            entry.get("_changed_by"),
+            entry.get("_changed_ts"),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def _version(row: Any) -> Dict[str, Any]:
+    """A stored note as the recent view is told of it when it is changed (SharedLessons._change)."""
+    return dict(number=int(row["id"]), thread_id=row["thread_id"], type=row["type"],
+                by=row["changed_by"] or row["thread_id"])
+
+
+def _became(board_id: str, number: int) -> Optional[str]:
+    """What became of a note that was changed or deleted; None for one that stands."""
+    last = None
+    while (later := STATE.store.one("SELECT id, type, content, changed_by FROM board_gists WHERE board_id = ? AND replaces = ?",
+                                    (board_id, number))) is not None:
+        last, number = later, int(later["id"])
+    if last is None:
+        return None
+    if last["type"] == DELETED:
+        return f"was deleted by {last['changed_by']}" + (f": {last['content']}" if last["content"] else "")
+    return f"was changed by {last['changed_by']} and is G{number} now: {last['type']}: {last['content']}"
+
+
+def _author_left(board_id: str, row: Any) -> bool:
+    """Whether the agent that wrote a note no longer holds its slot."""
+    return float(row["ts_epoch"]) * 1000 < RUN_START_MS or STATE.store.one(
+        "SELECT 1 FROM board_gists WHERE board_id = ? AND thread_id = ? AND type IN ('ONBOARD', 'RETIRE') "
+        "AND ts_epoch > ?", (board_id, row["thread_id"], row["ts_epoch"])) is not None
+
+
+def _changeable(board_id: str, label: str, agent: str) -> Tuple[Optional[Any], str]:
+    """The note an agent may change or delete under this label, or None and why there is none."""
+    number = unfold_mod.parse_label(label)
+    row = STATE.store.one("SELECT * FROM board_gists WHERE board_id = ? AND id = ?", (board_id, number or 0))
+    if row is None or row["type"] == DELETED:
+        return None, f"there is no note {label}"
+    became = _became(board_id, number)
+    if became:
+        return None, f"G{number} {became}"
+    if row["type"] in ("ONBOARD", "RETIRE") or row["thread_id"] == BOARD_OPERATOR:
+        return None, f"G{number} is a note of the system's, which no agent changes"
+    if row["type"] == "CLAIM" and row["thread_id"] != agent and not _author_left(board_id, row):
+        return None, f"G{number} is a CLAIM of {row['thread_id']}, who is at work: only its author changes it"
+    return row, ""
 
 
 def _is_run_phase(entry: Dict[str, Any]) -> bool:
@@ -278,34 +361,31 @@ async def _queue_run_phase(board_id: str, entry: Dict[str, Any]) -> None:
     event_id = f"run-phase:{_gist_id(entry)}"
     summary = (entry["content"] + ". The reminder is pinned under RUN PHASE at the top of "
                f"the shared context and of {unfold_mod.MCP_BOARD}board_read.")
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            # Started: a turn is in flight (its kickoff's, perhaps) or one was delivered.
-            await cur.execute("SELECT DISTINCT agent FROM events WHERE agent IN ("
-                              + ", ".join(["%s"] * len(members)) + ") AND (state = 'sending' "
-                              "OR (state = 'sent' AND sent_at IS NOT NULL))", tuple(members))
-            started = sorted(row[0] for row in await cur.fetchall())
-            for agent in started:
-                payload = dict(event_id=event_id, source='system', target_agent=agent, kind='run_phase',
-                    summary=summary, observed_at=now, raw=dict(board_id=board_id, gist_id=_gist_id(entry)))
-                await cur.execute("INSERT IGNORE INTO events (dedup_key, source, agent, payload, created_at) "
-                    "VALUES (%s, 'system', %s, %s, %s)", (event_id, agent, json.dumps(payload), now))
-        await conn.commit()
+    # Started: a turn is in flight (its kickoff's, perhaps) or one was delivered.
+    started = sorted(row[0] for row in STATE.store.rows(
+        "SELECT DISTINCT agent FROM events WHERE agent IN ("
+        + ", ".join(["?"] * len(members)) + ") AND (state = 'sending' "
+        "OR (state = 'sent' AND sent_at IS NOT NULL))", tuple(members)))
+    for agent in started:
+        payload = dict(event_id=event_id, source='system', target_agent=agent, kind='run_phase',
+            summary=summary, observed_at=now, raw=dict(board_id=board_id, gist_id=_gist_id(entry)))
+        STATE.store.execute("INSERT OR IGNORE INTO events (dedup_key, source, agent, payload, created_at) "
+            "VALUES (?, 'system', ?, ?, ?)", (event_id, agent, json.dumps(payload), now))
 
 
 async def _retire_run_phase_events(agent: str, board_id: str, gist_id: int) -> None:
     """The agent saw the board's phase: its router must not start a turn just to show it again."""
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "INSERT IGNORE INTO shown (event_id, agent) SELECT id, agent FROM events "
-                " WHERE agent = %s AND state = 'pending' "
-                "   AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kind')) = 'run_phase' "
-                "   AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.raw.board_id')) = %s "
-                "   AND CAST(JSON_EXTRACT(payload, '$.raw.gist_id') AS UNSIGNED) <= %s",
-                (agent, board_id, gist_id),
-            )
-        await conn.commit()
+    STATE.store.execute(
+        "INSERT OR IGNORE INTO shown (event_id, agent) SELECT id, agent FROM events "
+        " WHERE agent = ? AND state = 'pending' "
+        "   AND json_extract(payload, '$.kind') = 'run_phase' "
+        "   AND json_extract(payload, '$.raw.board_id') = ? "
+        "   AND CAST(json_extract(payload, '$.raw.gist_id') AS INTEGER) <= ?",
+        (agent, board_id, gist_id),
+    )
+
+
+MARKER_TRIES = 5
 
 
 def _publish_marker(marker: Path, value: Dict[str, Any]) -> None:
@@ -333,13 +413,15 @@ def _publish_marker(marker: Path, value: Dict[str, Any]) -> None:
 
 # The turn record is small; the file is the worker's, so more than this is not one.
 TURN_FILE_LIMIT = 1 << 16
+# Where each worker's bridge keeps its socket and its turn records (<run>/acp/<worker>/).
+ACP_ROOT = Path(os.environ.get('BOARD_ACP_ROOT', '/data/acp')).resolve()
 
 
 def _current_turn(agent: str) -> Optional[Dict[str, Any]]:
     """The worker's current turn, else None. The file is in the worker's own directory and read on the board's
     only event loop: it is opened without following a link and without waiting, and only a small regular
     file holding a turn is one."""
-    root = Path(os.environ.get('BOARD_ACP_ROOT', '/data/acp')).resolve()
+    root = ACP_ROOT
     worker = root / agent
     if worker.parent != root:
         raise HTTPException(status_code=400, detail='invalid worker identity')
@@ -364,6 +446,15 @@ def _current_turn(agent: str) -> Optional[Dict[str, Any]]:
     return current
 
 
+def _storable(*texts: Optional[str]) -> bool:
+    # Text the database cannot store (a lone surrogate, say) would fail every later read of the board.
+    try:
+        "".join(text or "" for text in texts).encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _gist_id(entry: Dict[str, Any]) -> int:
     lab = entry.get("_label")
     if isinstance(lab, str) and lab.startswith("G") and lab[1:].isdigit():
@@ -385,13 +476,10 @@ def _require_queue(agent: str) -> None:
 
 
 async def _get_board_cursor(agent: str, board_id: str) -> int:
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "SELECT gist_id FROM board_cursor WHERE agent=%s AND board_id=%s",
-                (agent, board_id),
-            )
-            row = await cur.fetchone()
+    row = STATE.store.one(
+        "SELECT gist_id FROM board_cursor WHERE agent=? AND board_id=?",
+        (agent, board_id),
+    )
     return int(row[0]) if row else 0
 
 
@@ -399,14 +487,12 @@ async def _advance_board_cursor(agent: str, board_id: str, gist_id: int) -> None
     if gist_id <= 0:
         return
     # Concurrent snapshot and shim acknowledgements must never move a cursor back.
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "INSERT INTO board_cursor (agent, board_id, gist_id) VALUES (%s,%s,%s) "
-                "ON DUPLICATE KEY UPDATE gist_id = GREATEST(gist_id, VALUES(gist_id))",
-                (agent, board_id, int(gist_id)),
-            )
-        await conn.commit()
+    STATE.store.execute(
+        "INSERT INTO board_cursor (agent, board_id, gist_id) VALUES (?,?,?) "
+        "ON CONFLICT(agent, board_id) DO UPDATE SET gist_id = MAX(gist_id, excluded.gist_id), "
+        "updated_at = CURRENT_TIMESTAMP",
+        (agent, board_id, int(gist_id)),
+    )
 
 
 async def _claim_pending_lease(agent: str) -> Optional[str]:
@@ -414,98 +500,73 @@ async def _claim_pending_lease(agent: str) -> Optional[str]:
     token = secrets.token_hex(16)
     now = time.time()
     until = now + PENDING_LEASE_SECONDS
-    acquired = False
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "UPDATE pending_leases SET lease_token=%s, lease_until=%s "
-                "WHERE agent=%s AND lease_until <= %s",
-                (token, until, agent, now),
-            )
-            acquired = cur.rowcount == 1
-            if not acquired:
-                await cur.execute(
-                    "INSERT IGNORE INTO pending_leases "
-                    "(agent, lease_token, lease_until) VALUES (%s,%s,%s)",
-                    (agent, token, until),
-                )
-                acquired = cur.rowcount == 1
-        await conn.commit()
+    acquired = STATE.store.execute(
+        "UPDATE pending_leases SET lease_token=?, lease_until=? "
+        "WHERE agent=? AND lease_until <= ?",
+        (token, until, agent, now),
+    ).rowcount == 1
+    if not acquired:
+        acquired = STATE.store.execute(
+            "INSERT OR IGNORE INTO pending_leases "
+            "(agent, lease_token, lease_until) VALUES (?,?,?)",
+            (agent, token, until),
+        ).rowcount == 1
     return token if acquired else None
 
 
 async def _release_pending_lease(agent: str, token: str) -> None:
     # An expired holder cannot release a newer wrapper's lease.
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "DELETE FROM pending_leases WHERE agent=%s AND lease_token=%s",
-                (agent, token),
-            )
-        await conn.commit()
-
-
-# Every table is defined once, in core/docker/mysql-init/, which MySQL applies to a fresh data
-# directory. The board creates none: one that is missing, or lacks a column the board reads, is reported at
-# startup.
-_TABLES = {
-    'events': ('id', 'agent', 'payload', 'state', 'created_at'),
-    'board_gists': ('id', 'board_id', 'thread_id', 'type', 'content', 'ts_epoch', 'expires_at', 'delegation_id',
-                    'detail'),
-    'shown': ('event_id', 'agent'),
-    'pending_leases': ('agent', 'lease_token', 'lease_until'),
-    'board_cursor': ('agent', 'board_id', 'gist_id'),
-}
-_NO_SUCH_TABLE = 1146
-_NO_SUCH_COLUMN = 1054
-
-
-async def _require_schema() -> None:
-    missing = []
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            for table, columns in _TABLES.items():
-                try:
-                    await cur.execute(f"SELECT {', '.join(columns)} FROM {table} LIMIT 0")
-                except aiomysql.Error as error:
-                    if not error.args or error.args[0] not in (_NO_SUCH_TABLE, _NO_SUCH_COLUMN):
-                        raise
-                    missing.append(f"{table} ({error.args[1]})" if len(error.args) > 1 else table)
-    if missing:
-        raise SystemExit("board: the database lacks what the board reads: " + "; ".join(missing)
-                         + "; start MySQL on a fresh data directory with core/docker/mysql-init/")
+    STATE.store.execute(
+        "DELETE FROM pending_leases WHERE agent=? AND lease_token=?",
+        (agent, token),
+    )
 
 
 app = FastAPI(title="agensh-board", version="0.1.0")
 
 
+@app.middleware("http")
+async def _run_only(request: Request, call_next):
+    """A request is the run's own when it carries the run's token or the harness's secret. Whether the board
+    is up is told to anybody."""
+    if BOARD_TOKEN and request.url.path != "/healthz":
+        if not (_same_secret(request.headers.get("x-board-token", ""), BOARD_TOKEN)
+                or _is_system(request.headers.get("x-internal-auth", ""))):
+            return JSONResponse(status_code=401, content={"detail": "the run's board token is required"})
+    return await call_next(request)
+
+
 @app.on_event("startup")
 async def _startup() -> None:
-    kwargs = _parse_dsn(MYSQL_DSN)
-    delays = [1, 2, 3, 5, 8, 13, 21]
-    last: Exception | None = None
-    for i, d in enumerate([0, *delays]):
-        if d:
-            await asyncio.sleep(d)
-        try:
-            _pool_max = int(os.environ.get("BOARD_MYSQL_POOL_MAX", "32"))
-            STATE.pool = await aiomysql.create_pool(
-                minsize=1, maxsize=_pool_max, **kwargs)
-            break
-        except Exception as e:
-            last = e
-            print(f"[board] mysql connect attempt {i + 1} failed: {e}", flush=True)
-    if STATE.pool is None:
-        raise SystemExit(f"board: cannot reach mysql after retries: {last}")
-    await _require_schema()
+    # The store creates what tables the database lacks (core/board-service/schema.sql), so a new task
+    # starts on an empty file and an old one on the context it left.
+    STATE.store = Store(DB_PATH)
     await STATE.hydrate()
 
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
-    if STATE.pool is not None:
-        STATE.pool.close()
-        await STATE.pool.wait_closed()
+    if STATE.store is not None:
+        STATE.store.close()
+
+
+@app.post("/system/members")
+async def post_system_member(member: MemberIn, x_internal_auth: str = Header('')) -> Dict[str, Any]:
+    """A worker that is added while the team works (agensh/team.py): a member of every board from now on."""
+    _system_auth(x_internal_auth)
+    for members in BOARD_MEMBERS.values():
+        members.add(member.agent)
+    SYSTEM_AGENTS.add(member.agent)
+    return {'agent': member.agent}
+
+
+@app.post("/system/board/{board_id}/release")
+async def post_system_release(board_id: str, member: MemberIn, x_internal_auth: str = Header('')) -> Dict[str, Any]:
+    """A worker that cannot go on and has not retired (agensh/team.py): nobody is on what it claimed."""
+    _system_auth(x_internal_auth)
+    async with STATE.write_locks.setdefault(board_id, asyncio.Lock()):
+        _release_claims(board_id, member.agent)
+    return {'agent': member.agent}
 
 
 @app.post("/system/events")
@@ -518,15 +579,12 @@ async def post_system_event(event: SystemEventIn, x_internal_auth: str = Header(
     if SYSTEM_EVENT_KIND.fullmatch(event.kind) is None or event.kind in RESERVED_EVENT_KINDS:
         raise HTTPException(status_code=400, detail='unsupported system event kind')
     now = int(time.time() * 1000)
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            for agent in sorted(set(event.agents)):
-                payload = dict(event_id=event.event_id, source='system', target_agent=agent,
-                    kind=event.kind, summary=event.summary, observed_at=now, raw=event.raw)
-                await cur.execute("INSERT IGNORE INTO events (dedup_key, source, agent, payload, created_at) "
-                    "VALUES (%s, 'system', %s, %s, %s)",
-                    (event.event_id, agent, json.dumps(payload), now))
-        await conn.commit()
+    for agent in sorted(set(event.agents)):
+        payload = dict(event_id=event.event_id, source='system', target_agent=agent,
+            kind=event.kind, summary=event.summary, observed_at=now, raw=event.raw)
+        STATE.store.execute("INSERT OR IGNORE INTO events (dedup_key, source, agent, payload, created_at) "
+            "VALUES (?, 'system', ?, ?, ?)",
+            (event.event_id, agent, json.dumps(payload), now))
     return {'queued': len(set(event.agents))}
 
 
@@ -536,16 +594,13 @@ async def get_system_queue(agent: str, x_internal_auth: str = Header('')) -> Dic
     """How many events are still to be delivered to an agent's current account, for the harness."""
     _system_auth(x_internal_auth)
     account = (_current_turn(agent) or {}).get('username')
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "SELECT COUNT(*) FROM events WHERE agent = %s "
-                " AND (state IN ('pending','sending','retrying') "
-                "      OR (state = 'failed' AND attempts < 5 AND next_retry_at IS NOT NULL)) "
-                " AND (%s IS NULL OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.raw.worker_account')) IS NULL "
-                "      OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.raw.worker_account')) = %s)",
-                (agent, account, account))
-            row = await cur.fetchone()
+    row = STATE.store.one(
+        "SELECT COUNT(*) FROM events WHERE agent = ? "
+        " AND (state IN ('pending','sending','retrying') "
+        "      OR (state = 'failed' AND attempts < 5 AND next_retry_at IS NOT NULL)) "
+        " AND (? IS NULL OR json_extract(payload, '$.raw.worker_account') IS NULL "
+        "      OR json_extract(payload, '$.raw.worker_account') = ?)",
+        (agent, account, account))
     return {'agent': agent, 'pending': int(row[0]) if row else 0}
 
 
@@ -553,26 +608,23 @@ async def get_system_queue(agent: str, x_internal_auth: str = Header('')) -> Dic
 async def get_system_newest(board_id: str, thread: str = Query(...), x_internal_auth: str = Header('')) -> Dict[str, Any]:
     """The number of the newest note an agent has on a board (0 without one), for the harness."""
     _system_auth(x_internal_auth)
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute("SELECT COALESCE(MAX(id), 0) FROM board_gists WHERE board_id = %s AND thread_id = %s",
-                              (board_id, thread))
-            row = await cur.fetchone()
+    row = STATE.store.one("SELECT COALESCE(MAX(id), 0) FROM board_gists WHERE board_id = ? "
+                          "AND COALESCE(changed_by, thread_id) = ?", (board_id, thread))
     return {'board_id': board_id, 'thread': thread, 'gist_id': int(row[0]) if row else 0}
 
 
 @app.get("/system/board/{board_id}/entries")
 async def get_system_entries(board_id: str, after: int = 0, limit: int = 200,
                              x_internal_auth: str = Header('')) -> Dict[str, Any]:
-    """The entries a board received after one, oldest first, for the harness: they trigger its skills."""
+    """The entries a board received after one, oldest first, for the harness: they trigger its skills. A note
+    that was changed is one, at the time of the change; a CLAIM that was changed after its author had left
+    is nobody's, and is none."""
     _system_auth(x_internal_auth)
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor(aiomysql.DictCursor) as cur:
-            await cur.execute(
-                "SELECT id, thread_id, type, content, detail, ts_epoch FROM board_gists "
-                " WHERE board_id = %s AND id > %s ORDER BY id LIMIT %s",
-                (board_id, int(after), max(1, min(500, int(limit)))))
-            rows = list(await cur.fetchall())
+    rows = STATE.store.rows(
+        "SELECT id, thread_id, type, content, detail, COALESCE(changed_at, ts_epoch) AS ts_epoch FROM board_gists "
+        f" WHERE board_id = ? AND id > ? AND {STANDING} "
+        "   AND NOT (type = 'CLAIM' AND changed_at IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= changed_at) ORDER BY id LIMIT ?",
+        (board_id, int(after), max(1, min(500, int(limit)))))
     return {'board_id': board_id, 'entries': [
         dict(id=int(row['id']), thread=row['thread_id'], type=row['type'], content=row['content'],
              detail=row['detail'], at_ms=int(float(row['ts_epoch']) * 1000)) for row in rows]}
@@ -581,28 +633,28 @@ async def get_system_entries(board_id: str, after: int = 0, limit: int = 200,
 @app.get("/pending/{agent}")
 async def get_pending(agent: str, limit: int = 50) -> Dict[str, Any]:
     # Only new DM posts, the harness's notices and peer gists use this path; edits/reactions stay queued,
-    # and so does a notice that is to be the agent's next prompt (raw.prompt).
+    # and so does a notice that is to be the agent's next prompt (raw.prompt) and a message that interrupts
+    # the turn (`interrupts`), whose turn begins with it.
     _require_queue(agent)
     lease_token = await _claim_pending_lease(agent)
     if lease_token is None:
         return {"agent": agent, "notices": []}
 
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor(aiomysql.DictCursor) as cur:
-            await cur.execute(
-                "SELECT e.id, e.payload FROM events e "
-                " LEFT JOIN shown s ON s.event_id = e.id AND s.agent = e.agent "
-                " WHERE e.agent = %s AND e.state = 'pending' "
-                "   AND ((e.source = 'mattermost' AND JSON_UNQUOTE(JSON_EXTRACT(e.payload, '$.kind')) = 'dm') "
-                "        OR JSON_EXTRACT(e.payload, '$.urgent') = true "
-                "        OR (e.source = 'system' "
-                "            AND JSON_UNQUOTE(JSON_EXTRACT(e.payload, '$.kind')) NOT IN ('run_phase') "
-                "            AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(e.payload, '$.raw.prompt')), 'false') <> 'true')) "
-                "   AND s.event_id IS NULL "
-                " ORDER BY e.id ASC LIMIT %s",
-                (agent, max(1, min(200, int(limit)))),
-            )
-            rows = list(await cur.fetchall())
+    # A JSON true reads as 1 here (SQLite's json_extract), a string as itself.
+    rows = STATE.store.rows(
+        "SELECT e.id, e.payload FROM events e "
+        " LEFT JOIN shown s ON s.event_id = e.id AND s.agent = e.agent "
+        " WHERE e.agent = ? AND e.state = 'pending' "
+        "   AND ((e.source = 'mattermost' AND json_extract(e.payload, '$.kind') = 'dm') "
+        "        OR json_extract(e.payload, '$.urgent') = 1 "
+        "        OR (e.source = 'system' "
+        "            AND json_extract(e.payload, '$.kind') NOT IN ('run_phase') "
+        "            AND COALESCE(json_extract(e.payload, '$.raw.prompt'), 0) <> 1)) "
+        "   AND COALESCE(json_extract(e.payload, '$.interrupts'), 0) <> 1 "
+        "   AND s.event_id IS NULL "
+        " ORDER BY e.id ASC LIMIT ?",
+        (agent, max(1, min(200, int(limit)))),
+    )
 
     cursors: Dict[str, int] = {}
     for bid in _agent_boards(agent):
@@ -637,13 +689,17 @@ async def get_pending(agent: str, limit: int = 50) -> Dict[str, Any]:
             snap = list(STATE.board(bid)._entries)
         except Exception:
             continue
-        fresh = [e for e in snap if not _is_run_phase(e)
-                 and _gist_id(e) > cursor and e.get("thread_id") != agent]
+        b = STATE.board(bid)
+        fresh = [e for e in b.news(agent, cursor, snap) if not _is_run_phase(e)
+                 and (e.get("_changed_by") or e.get("thread_id")) != agent]
         phase = STATE.run_phases.get(bid)
         if phase and _gist_id(phase) > await _get_board_cursor(agent, _phase_cursor_key(bid)):
             fresh.append(phase)
         fresh.sort(key=_gist_id)
-        b = STATE.board(bid)
+        # With the last note the viewer is past every deletion there is: one it is not told of, since it never
+        # had the note, is no news once it has read on.
+        last = next((e for e in reversed(fresh) if not _is_run_phase(e)), None)
+        passed = max((_gist_id(e) for e in snap if e.get("type") == DELETED), default=0)
         rendered: List[Dict[str, Any]] = []
         for e in fresh:
             try:
@@ -651,7 +707,8 @@ async def get_pending(agent: str, limit: int = 50) -> Dict[str, Any]:
             except Exception:
                 break
             prefix = "p" if _is_run_phase(e) else "g"
-            notices.append({"id": f"{prefix}{_gist_id(e)}", "text": line})
+            number = max(_gist_id(e), passed) if e is last else _gist_id(e)
+            notices.append({"id": f"{prefix}{number}", "text": line})
             rendered.append(e)
 
         try:
@@ -699,28 +756,26 @@ async def post_shown(agent: str, body: Dict[str, Any]) -> Dict[str, Any]:
         elif s.lstrip("-").isdigit():
             event_ids.append(int(s))
     if not event_ids and not gist_ids and not phase_ids:
+        # Nothing to record, but the caller is done with what it was shown: its lease goes.
+        if lease_token is not None:
+            await _release_pending_lease(agent, lease_token)
         return {"recorded": 0}
     if event_ids:
-        async with STATE.pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.executemany(
-                    "INSERT IGNORE INTO shown (event_id, agent) VALUES (%s, %s)",
-                    [(i, agent) for i in event_ids],
-                )
-            await conn.commit()
+        STATE.store.executemany(
+            "INSERT OR IGNORE INTO shown (event_id, agent) VALUES (?, ?)",
+            [(i, agent) for i in event_ids],
+        )
+    before: Dict[str, int] = {}
     if gist_ids or phase_ids:
         # Gist ids are global, but cursors are per board. Resolve each ack to its
         # actual board rather than pushing every board to the global maximum;
         # otherwise a temporarily unreadable board can lose lower-numbered gists.
         all_gist_ids = gist_ids + phase_ids
-        placeholders = ",".join(["%s"] * len(all_gist_ids))
-        async with STATE.pool.acquire() as conn:
-            async with conn.cursor(aiomysql.DictCursor) as cur:
-                await cur.execute(
-                    f"SELECT id, board_id, thread_id, type, delegation_id FROM board_gists WHERE id IN ({placeholders})",
-                    tuple(all_gist_ids),
-                )
-                gist_rows = list(await cur.fetchall())
+        placeholders = ",".join(["?"] * len(all_gist_ids))
+        gist_rows = [dict(row) for row in STATE.store.rows(
+            f"SELECT id, board_id, thread_id, type, delegation_id FROM board_gists WHERE id IN ({placeholders})",
+            tuple(all_gist_ids),
+        )]
         allowed = set(_agent_boards(agent))
         tops: Dict[str, int] = {}
         phases: Dict[str, int] = {}
@@ -734,9 +789,11 @@ async def post_shown(agent: str, body: Dict[str, Any]) -> Dict[str, Any]:
                     continue
                 tops[bid] = max(tops.get(bid, 0), int(row["id"]))
         for bid, top in tops.items():
+            before[bid] = await _get_board_cursor(agent, bid)
             await _advance_board_cursor(agent, bid, top)
         for bid, top in phases.items():
             await _retire_run_phase_events(agent, bid, top)
+    STATE.shown.setdefault(agent, collections.deque(maxlen=SHOWN_KEPT)).append((time.time(), event_ids, before))
     if lease_token is not None:
         # The mutex was acquired before /pending read anything, so after all
         # retirement writes above commit there is no stale losing reader to race
@@ -745,27 +802,59 @@ async def post_shown(agent: str, body: Dict[str, Any]) -> Dict[str, Any]:
     return {"recorded": len(event_ids) + len(gist_ids) + len(phase_ids)}
 
 
+@app.post("/unshown/{agent}")
+async def post_unshown(agent: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    """What an agent was shown in tool results since `since_ms` did not surely come into its conversation: its
+    turn was ended (core/agent/acp_bridge.py). It is shown again, twice rather than never."""
+    _require_queue(agent)
+    since = float((body or {}).get("since_ms") or 0) / 1000
+    # A wrapper that is showing notices at this moment reports them first; one that was ended never does.
+    until = time.time() + UNSHOWN_WAIT_SECONDS
+    while (lease_token := await _claim_pending_lease(agent)) is None and time.time() < until:
+        await asyncio.sleep(0.05)
+    again = [one for one in STATE.shown.get(agent, ()) if one[0] >= since]
+    for one in again:
+        _, event_ids, before = one
+        STATE.shown[agent].remove(one)
+        rows = [(i, agent) for i in event_ids]
+        STATE.store.executemany("DELETE FROM shown WHERE event_id = ? AND agent = ?", rows)
+        # Its router may have retired them already, as shown.
+        STATE.store.executemany(
+            "UPDATE events SET state = 'pending', sent_at = NULL WHERE id = ? AND agent = ? AND state = 'sent'", rows)
+        for bid, gist_id in before.items():
+            STATE.store.execute("UPDATE board_cursor SET gist_id = MIN(gist_id, ?) WHERE agent = ? AND board_id = ?",
+                                (gist_id, agent, bid))
+    if lease_token is not None:
+        await _release_pending_lease(agent, lease_token)
+    return {"unshown": len(again)}
+
+
 
 @app.get("/healthz")
 async def healthz() -> Dict[str, Any]:
     return {"ok": True, "boards": list(STATE.boards.keys())}
 
 
+def _unread_messages(agent: str) -> int:
+    """How many messages that interrupt (the user's, a peer's to it) wait for an agent, or are on their way to it."""
+    row = STATE.store.one("SELECT COUNT(*) FROM events WHERE agent = ? AND state IN ('pending','sending') AND sent_at IS NULL "
+                          "AND COALESCE(json_extract(payload, '$.interrupts'), 0) = 1", (agent,))
+    return int(row[0]) if row else 0
+
+
 @app.post("/board/{board_id}/note", response_model=NoteOut)
-async def post_note(board_id: str, note: NoteIn, request: Request, x_internal_auth: str = Header('')) -> NoteOut:
-    _authorize(note.thread_id, board_id, request, x_internal_auth)
-    clean, status = verify_note({"type": note.type, "content": note.content})
+async def post_note(board_id: str, note: NoteIn, x_internal_auth: str = Header('')) -> NoteOut:
+    _authorize(note.thread_id, board_id, x_internal_auth)
+    # A worker's note that is too long is refused, so that it is not stored saying something else; the
+    # harness's own (a skill's, also one it writes in a worker's name) is stored up to its length.
+    clean, status = verify_note({"type": note.type, "content": note.content}, cut=_is_system(x_internal_auth))
     if clean is None:
         return NoteOut(status="rejected", reason=status)
-    try:
-        # Text the database cannot store (a lone surrogate, say) would fail every later read of the board.
-        clean["content"].encode("utf-8")
-        (note.detail or "").encode("utf-8")
-    except UnicodeEncodeError:
+    if not _storable(clean["content"], note.detail, note.delegation_id):
         return NoteOut(status="rejected", reason="invalid-text")
     marker = None
-    if clean["type"] in ("PATCH_SUMMARY", "RETIRE"):
-        root = Path(os.environ.get('BOARD_ACP_ROOT', '/data/acp')).resolve()
+    if clean["type"] in ("UPDATE_SUMMARY", "RETIRE"):
+        root = ACP_ROOT
         worker = root / note.thread_id
         if worker.parent != root:
             raise HTTPException(status_code=400, detail="invalid worker identity")
@@ -781,6 +870,9 @@ async def post_note(board_id: str, note: NoteIn, request: Request, x_internal_au
                 marker = worker / (turn_id + ".retire.json")
         elif clean["type"] == "RETIRE":
             return NoteOut(status="rejected", reason="no-active-worker-session")
+        if marker and not _is_system(x_internal_auth) and _unread_messages(note.thread_id):
+            return NoteOut(status="rejected", reason="a message to you is not read yet: your next turn begins with it, "
+                                                     "and you can retire after that")
     b = STATE.board(board_id)
     async with STATE.write_locks.setdefault(board_id, asyncio.Lock()):
         # Keep admission, persisted ID assignment and detail caching ordered per board.
@@ -789,16 +881,12 @@ async def post_note(board_id: str, note: NoteIn, request: Request, x_internal_au
             type=clean["type"],
             content=clean["content"],
             delegation_id=note.delegation_id,
-            ttl_seconds=(
-                note.ttl_seconds
-                if note.ttl_seconds is not None
-                else (CLAIM_TTL_SECONDS if clean["type"] == "CLAIM" else None)
-            ),
+            ttl_seconds=note.ttl_seconds if note.ttl_seconds is not None else CLAIM_TTL_SECONDS,
         )
         if entry is None:
             return NoteOut(status="rejected", reason="admission-filter")
         # Recorded before it is shown: a note the history could not take changes nothing of the view (not the
-        # patch it would have replaced there, nor the one it would have marked as failed).
+        # summary it would have replaced there, nor the one it would have marked as failed).
         gid = await _persist_gist(board_id, entry, detail=note.detail)
         entry["_label"] = f"G{gid}"
         entry["_has_detail"] = bool(note.detail)
@@ -807,6 +895,11 @@ async def post_note(board_id: str, note: NoteIn, request: Request, x_internal_au
             STATE.details.setdefault(board_id, {})[gid] = note.detail
         if _is_run_phase(entry):
             STATE.run_phases[board_id] = entry
+        if clean["type"] in ("RETIRE", "ONBOARD"):
+            # The agent that held the slot has left: nobody is on what it claimed (the one that takes its place claims anew).
+            _release_claims(board_id, note.thread_id)
+        elif clean["type"] == "CLAIM" and CLAIM_TTL_SECONDS is None:
+            _release_claims(board_id, note.thread_id, but=gid)
     if _is_run_phase(entry):
         try:
             await _queue_run_phase(board_id, entry)
@@ -814,18 +907,125 @@ async def post_note(board_id: str, note: NoteIn, request: Request, x_internal_au
             # The phase is pinned: busy workers still see it, idle ones at their next turn.
             print(f"[board] run phase G{gid} pinned without waking idle workers: {error}", flush=True)
     if marker:
-        _publish_marker(marker, {"gist_id": gid, "board_id": board_id, "admitted_at_ms": int(time.time() * 1000)})
+        record = {"gist_id": gid, "board_id": board_id, "admitted_at_ms": int(time.time() * 1000)}
+        if note.more_work is not None:
+            # The worker's answer goes to its bridge with the retirement: the router hands it to the
+            # identity service, which then replaces the worker or closes its slot.
+            record["more_work"] = bool(note.more_work)
+        # The retirement is on the board: its marker is what ends the worker's session. A write that fails
+        # (a disk that is full for a moment) is tried again before the worker is told that it did.
+        for attempt in range(MARKER_TRIES):
+            try:
+                _publish_marker(marker, record)
+                break
+            except OSError:
+                if attempt == MARKER_TRIES - 1:
+                    raise
+                await asyncio.sleep(1)
     return NoteOut(status="admitted", gist_id=gid, label=f"G{gid}")
+
+
+def _release_claims(board_id: str, agent: str, but: int = 0) -> None:
+    """Nobody is on what the agent's claims name any more, but for the one numbered `but`: no view shows them as a peer's
+    current target from now on. They stay in the history."""
+    now = time.time()
+    if STATE.board(board_id).release_claims(agent, now, but=f"G{but}"):
+        STATE.store.execute(
+            "UPDATE board_gists SET expires_at = ? WHERE board_id = ? AND thread_id = ? AND type = 'CLAIM' AND id <> ? "
+            "AND (expires_at IS NULL OR expires_at > ?)", (now - 0.001, board_id, agent, but, now))
+
+
+async def _replace(board_id: str, row: Any, entry: Dict[str, Any], detail: Optional[str] = None) -> int:
+    """Record a change of a note, or its deletion, and show it."""
+    number = await _persist_gist(board_id, entry, detail=detail, replaces=int(row["id"]))
+    entry["_label"] = f"G{number}"
+    entry["_has_detail"] = bool(detail)
+    await STATE.board(board_id).change(_version(row), entry)
+    if detail:
+        STATE.details.setdefault(board_id, {})[number] = detail
+    return number
+
+
+def _edits_allowed() -> None:
+    if not BOARD_EDITS:
+        raise HTTPException(status_code=403, detail="the notes of this run's board are not changed")
+
+
+@app.post("/board/{board_id}/edit", response_model=NoteOut)
+async def post_edit(board_id: str, edit: EditIn, x_internal_auth: str = Header('')) -> NoteOut:
+    _authorize(edit.thread_id, board_id, x_internal_auth)
+    _edits_allowed()
+    async with STATE.write_locks.setdefault(board_id, asyncio.Lock()):
+        row, why = _changeable(board_id, edit.label, edit.thread_id)
+        if row is None:
+            return NoteOut(status="rejected", reason=why)
+        clean, why = verify_note({"type": edit.type or row["type"],
+                                  "content": row["content"] if edit.content is None else edit.content})
+        # What is not given stays; an empty detail takes the note's away.
+        detail = (row["detail"] if edit.detail is None else edit.detail) or None
+        if clean is None:
+            return NoteOut(status="rejected", reason=why)
+        if clean["type"] in ("ONBOARD", "RETIRE"):
+            return NoteOut(status="rejected", reason=f"{clean['type']} is the system's: no note becomes one")
+        if not _storable(clean["content"], detail):
+            return NoteOut(status="rejected", reason="invalid-text")
+        if (clean["type"], clean["content"], detail) == (row["type"], row["content"], row["detail"] or None):
+            return NoteOut(status="rejected", reason=f"G{row['id']} says that already")
+        now, expires_at = time.time(), None
+        if clean["type"] == "CLAIM":
+            if row["thread_id"] == edit.thread_id and not _author_left(board_id, row):
+                expires_at = None if CLAIM_TTL_SECONDS is None else now + CLAIM_TTL_SECONDS
+            elif row["type"] == "CLAIM":
+                # Its author has left: it says something else now, and is still nobody's.
+                expires_at = min(float(row["expires_at"] or now), now)
+            else:
+                return NoteOut(status="rejected", reason="a CLAIM says what its author is on: write one of your own")
+        if row["type"] == "UPDATE_SUMMARY" and row["delegation_id"] is not None and not any(
+                e.get("_label") == f"G{row['id']}" for e in STATE.board(board_id)._entries):
+            later = STATE.store.one(
+                "SELECT MAX(id) FROM board_gists WHERE board_id = ? AND thread_id = ? AND delegation_id = ? "
+                "AND type = 'UPDATE_SUMMARY' AND ts_epoch > ?",
+                (board_id, row["thread_id"], row["delegation_id"], row["ts_epoch"]))[0]
+            if later:
+                return NoteOut(status="rejected", reason=f"its author has written G{later} in the place of G{row['id']}")
+        entry = {"ts": float(row["ts_epoch"]), "thread_id": row["thread_id"], **clean, "_expires_at": expires_at,
+                 "delegation_id": row["delegation_id"], "_changed_by": edit.thread_id, "_changed_ts": now}
+        number = await _replace(board_id, row, entry, detail)
+        if clean["type"] == "CLAIM" and row["thread_id"] == edit.thread_id and CLAIM_TTL_SECONDS is None:
+            _release_claims(board_id, edit.thread_id, but=number)
+    return NoteOut(status="admitted", gist_id=number, label=f"G{number}")
+
+
+@app.post("/board/{board_id}/delete")
+async def post_delete(board_id: str, delete: DeleteIn, x_internal_auth: str = Header('')) -> Dict[str, Any]:
+    _authorize(delete.thread_id, board_id, x_internal_auth)
+    _edits_allowed()
+    reason = (delete.reason or "").strip()
+    if len(reason) > MAX_CONTENT_CHARS:
+        return {"status": "rejected", "reason": f"too long: {len(reason)} characters, and a reason holds {MAX_CONTENT_CHARS}"}
+    if not _storable(reason):
+        return {"status": "rejected", "reason": "invalid-text"}
+    deleted, refused = [], []
+    async with STATE.write_locks.setdefault(board_id, asyncio.Lock()):
+        for label in dict.fromkeys(delete.labels):
+            row, why = _changeable(board_id, label, delete.thread_id)
+            if row is None:
+                refused.append(why)
+                continue
+            now = time.time()
+            await _replace(board_id, row, {"ts": now, "thread_id": delete.thread_id, "type": DELETED, "content": reason,
+                                           "_changed_by": delete.thread_id, "_changed_ts": now})
+            deleted.append(f"G{row['id']}")
+    return {"status": "admitted" if deleted else "rejected", "deleted": deleted, "refused": refused}
 
 
 @app.get("/board/{board_id}/read")
 async def get_read(
     board_id: str,
-    request: Request,
     viewer: str = Query(..., description="Agent identity of the reader"),
     x_internal_auth: str = Header(''),
 ) -> Dict[str, Any]:
-    _authorize(viewer, board_id, request, x_internal_auth)
+    _authorize(viewer, board_id, x_internal_auth)
     board = STATE.board(board_id)
     entries = [e for e in await board.read() if not _is_run_phase(e)]
     rendered = board.format_for_prompt(entries)
@@ -836,9 +1036,8 @@ async def get_read(
 
 
 @app.post("/board/{board_id}/lifecycle")
-async def post_lifecycle(board_id: str, request: Request, viewer: str = Query(...),
-                         x_internal_auth: str = Header('')) -> Dict[str, Any]:
-    _authorize(viewer, board_id, request, x_internal_auth)
+async def post_lifecycle(board_id: str, viewer: str = Query(...), x_internal_auth: str = Header('')) -> Dict[str, Any]:
+    _authorize(viewer, board_id, x_internal_auth)
     out_dir = Path(os.environ.get("BOARD_LIFECYCLE_DIR", "/data/lifecycle"))
     path = out_dir / f"{board_id}.jsonl"
     root = os.path.realpath(out_dir)
@@ -852,9 +1051,8 @@ async def post_lifecycle(board_id: str, request: Request, viewer: str = Query(..
 
 
 @app.get("/board/{board_id}/read_all")
-async def get_read_all(board_id: str, request: Request, viewer: str = Query(...),
-                       x_internal_auth: str = Header('')) -> Dict[str, Any]:
-    _authorize(viewer, board_id, request, x_internal_auth)
+async def get_read_all(board_id: str, viewer: str = Query(...), x_internal_auth: str = Header('')) -> Dict[str, Any]:
+    _authorize(viewer, board_id, x_internal_auth)
     b = STATE.board(board_id)
     entries = await b.read_all()
     return {"board_id": board_id, "count": len(entries), "entries": entries}
@@ -863,7 +1061,6 @@ async def get_read_all(board_id: str, request: Request, viewer: str = Query(...)
 @app.get("/board/{board_id}/grep")
 async def get_grep(
     board_id: str,
-    request: Request,
     viewer: str = Query(..., description="Agent identity of the reader"),
     words: str = Query(
         "",
@@ -875,7 +1072,7 @@ async def get_grep(
     types: str = Query("", description="Optional type filter, '|' separated (e.g. FAIL|FACT)"),
     x_internal_auth: str = Header(''),
 ) -> Dict[str, Any]:
-    _authorize(viewer, board_id, request, x_internal_auth)
+    _authorize(viewer, board_id, x_internal_auth)
 
     node = None
     if (words or "").strip():
@@ -901,34 +1098,25 @@ async def get_grep(
             detail="provide words and/or types; both empty would return the whole board",
         )
 
-    def _lit(term: str) -> str:
-        # Search terms are literal substrings, including SQL LIKE wildcard characters.
-        out = term.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-        return f"%{out}%"
-
-    where = ["board_id=%s"]
+    where = ["board_id=?", STANDING]
     params: List[Any] = [board_id]
     if node is not None:
-        frag, ps = gquery.compile_sql(node, _lit)
+        frag, ps = gquery.compile_sql(node)
         where.append(frag)
         params.extend(ps)
     if type_filter:
-        where.append("type IN (" + ",".join(["%s"] * len(type_filter)) + ")")
+        where.append("type IN (" + ",".join(["?"] * len(type_filter)) + ")")
         params.extend(type_filter)
     where_sql = " AND ".join(where)
 
-    async with STATE.pool.acquire() as conn:
-        async with conn.cursor(aiomysql.DictCursor) as cur:
-            await cur.execute(f"SELECT COUNT(*) AS n FROM board_gists WHERE {where_sql}", params)
-            row = await cur.fetchone()
-            total = int((row or {}).get("n", 0))
-            await cur.execute(
-                "SELECT id, board_id, thread_id, type, content, delegation_id, ts_epoch, "
-                "(detail IS NOT NULL AND detail <> '') AS has_detail "
-                f"FROM board_gists WHERE {where_sql} ORDER BY id DESC LIMIT %s",
-                params + [int(limit)],
-            )
-            rows = await cur.fetchall() or []
+    row = STATE.store.one(f"SELECT COUNT(*) AS n FROM board_gists WHERE {where_sql}", params)
+    total = int(row["n"]) if row else 0
+    rows = [dict(r) for r in STATE.store.rows(
+        "SELECT id, board_id, thread_id, type, content, delegation_id, ts_epoch, "
+        "(detail IS NOT NULL AND detail <> '') AS has_detail, changed_by, changed_at "
+        f"FROM board_gists WHERE {where_sql} ORDER BY id DESC LIMIT ?",
+        params + [int(limit)],
+    )]
 
     # Fetch the newest matches, then render that window in chronological order.
     rows = list(reversed(rows))
@@ -957,6 +1145,8 @@ async def get_grep(
             "_expires_at": None,
             "_label": f"G{int(r['id'])}",
             "_has_detail": bool(r.get("has_detail")),
+            "_changed_by": r.get("changed_by"),
+            "_changed_ts": r.get("changed_at"),
         }
         for r in rows
     ]
@@ -981,7 +1171,6 @@ async def get_grep(
 
 @app.get("/snapshot")
 async def get_snapshot(
-    request: Request,
     viewer: str = Query(..., description="Agent identity of the reader"),
     boards: str = Query(..., description="Comma-separated board ids"),
     fresh: bool = Query(False, description="Include previously delivered notes for a fresh session"),
@@ -991,7 +1180,7 @@ async def get_snapshot(
     if not board_ids:
         raise HTTPException(status_code=400, detail="boards must be non-empty")
     for bid in board_ids:
-        _authorize(viewer, bid, request, x_internal_auth)
+        _authorize(viewer, bid, x_internal_auth)
 
     snaps, at = await STATE.snapshot_many(board_ids)
     # Turn starts consume unread gists; explicit board_read returns the live view.
@@ -1000,9 +1189,11 @@ async def get_snapshot(
         b = STATE.board(bid)
         phase = STATE.run_phases.get(bid)
         snap = [e for e in snaps[bid] if not _is_run_phase(e)]
-        if not fresh:
-            _cur = await _get_board_cursor(viewer, bid)
-            snap = [e for e in snap if _gist_id(e) > _cur]
+        newest = max((_gist_id(e) for e in snap), default=0)
+        if fresh:
+            snap = [e for e in snap if e.get("type") != DELETED]
+        else:
+            snap = b.news(viewer, await _get_board_cursor(viewer, bid), snap)
         entries = b._select_entries(snap)
         rendered = b.format_for_prompt(entries)
         idx = unfold_mod.render_index(entries)
@@ -1013,9 +1204,7 @@ async def get_snapshot(
         try:
             # Past every note this snapshot considered: one it folded into another or left out as an
             # expired claim is not news at the next turn either.
-            await _advance_board_cursor(
-                viewer, bid, max((_gist_id(e) for e in snap), default=0)
-            )
+            await _advance_board_cursor(viewer, bid, newest)
             if phase:
                 await _advance_board_cursor(viewer, _phase_cursor_key(bid), _gist_id(phase))
                 await _retire_run_phase_events(viewer, bid, _gist_id(phase))
@@ -1027,19 +1216,19 @@ async def get_snapshot(
 @app.get("/board/{board_id}/unfold")
 async def get_unfold(
     board_id: str,
-    request: Request,
     viewer: str = Query(...),
     labels: str = Query(..., description="Comma-separated gist labels, e.g. G12,G7"),
     x_internal_auth: str = Header(''),
 ) -> Dict[str, Any]:
-    _authorize(viewer, board_id, request, x_internal_auth)
+    _authorize(viewer, board_id, x_internal_auth)
     requested = [label for label in labels.split(",") if label.strip()]
     if not requested:
         raise HTTPException(status_code=400, detail="labels must be non-empty")
-    return {"board_id": board_id, **unfold_mod.unfold(requested, STATE.details.get(board_id, {}))}
+    became = {number: text for number in map(unfold_mod.parse_label, requested[:unfold_mod.MAX_UNFOLD_LABELS])
+              if number is not None and (text := _became(board_id, number))}
+    return {"board_id": board_id, **unfold_mod.unfold(requested, STATE.details.get(board_id, {}), became)}
 
 
 if __name__ == "__main__":
     import uvicorn
-    # No proxy stands in front of the board: the peer address is the caller's, whatever headers it sends.
-    uvicorn.run(app, host="0.0.0.0", port=LISTEN_PORT, log_level="info", proxy_headers=False)
+    uvicorn.run(app, host=LISTEN_HOST, port=LISTEN_PORT, log_level="info", proxy_headers=False, workers=1)

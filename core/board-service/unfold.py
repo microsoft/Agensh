@@ -19,7 +19,8 @@ def parse_label(label: str) -> Optional[int]:
     return int(match.group(1)) if match else None
 
 
-def unfold(labels: List[str], details: Dict[int, str]) -> Dict[str, Any]:
+def unfold(labels: List[str], details: Dict[int, str], became: Dict[int, str] | None = None) -> Dict[str, Any]:
+    # `became`: what became of the notes among them that were changed or deleted since.
     requested = [label.strip() for label in labels if label and label.strip()]
     kept, dropped = requested[:MAX_UNFOLD_LABELS], requested[MAX_UNFOLD_LABELS:]
     blocks: List[str] = []
@@ -27,6 +28,10 @@ def unfold(labels: List[str], details: Dict[int, str]) -> Dict[str, Any]:
     unknown: List[str] = []
     for label in kept:
         gid = parse_label(label)
+        if became and gid in became:
+            blocks.append(f"[G{gid}] {became[gid]}")
+            resolved.append(label)
+            continue
         detail = details.get(gid) if gid is not None else None
         if not detail:
             unknown.append(label)

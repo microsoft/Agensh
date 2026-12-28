@@ -1,0 +1,20 @@
+#!/bin/sh
+# The agensh launcher, run with the Python the skill was installed with (install.sh): `agensh help`.
+set -eu
+self="$0"
+# The command may be reached through a link (<home>/bin/agensh, ~/.local/bin/agensh).
+while [ -L "$self" ]; do
+    target="$(readlink "$self")"
+    case "$target" in /*) self="$target" ;; *) self="$(dirname "$self")/$target" ;; esac
+done
+ROOT="$(cd "$(dirname "$self")/.." && pwd -P)"
+AGENSH_HOME="${AGENSH_HOME:-$HOME/.agensh}"
+export AGENSH_HOME
+# (Its directory and not the link to it: what this starts keeps its Python when a later installation has another.)
+PYTHON="$(cd "$AGENSH_HOME/opt/venv/bin" 2>/dev/null && pwd -P || :)/python"
+if [ ! -x "$PYTHON" ]; then
+    echo "agensh: not installed under $AGENSH_HOME: run $ROOT/install.sh" >&2
+    exit 1
+fi
+# -E: a PYTHONPATH of the user's may name packages of another Python (the workers' harness keeps it).
+exec "$PYTHON" -E "$ROOT/agensh/__main__.py" "$@"

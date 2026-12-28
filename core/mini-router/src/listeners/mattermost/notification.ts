@@ -3,6 +3,8 @@
  * Keep DM and channel message bodies untruncated, so long notices arrive whole.
  * Summaries normalize whitespace; the raw payload retains the original text.
  */
+import { written } from "../../group_messages.ts";
+import { USER_MESSAGE } from "../../state.ts";
 import type { UEM } from "../../uem.ts";
 
 export interface MattermostWsBroadcast {
@@ -23,6 +25,7 @@ export interface MattermostPost {
   message: string;
   type?: string;
   root_id?: string;
+  props?: Record<string, unknown>;
 }
 
 export interface MattermostWsEvent {
@@ -67,15 +70,89 @@ export interface KickoffMatch {
 }
 
 export function isKickoff(
-  payload: { source?: unknown; kind?: unknown; raw?: unknown },
+  payload: { source?: unknown; kind?: unknown; raw?: unknown; interrupts?: unknown },
   match: KickoffMatch,
 ): boolean {
   if (payload.source !== "mattermost" || payload.kind !== "dm") return false;
   const data = (payload.raw as { data?: { post?: unknown; sender_name?: unknown } } | null | undefined)?.data;
   if (match.postId) return parsePostMaybe(data?.post)?.id === match.postId;
   if (!match.sender) return true;
+  // A message that interrupts is the user's own, who writes from the same account.
+  return payload.interrupts !== true && typeof data?.sender_name === "string" && sameAccount(data.sender_name, match.sender);
+}
+
+/**
+ * A message from the user to the whole team (`agensh tell`): a post in a channel by the account that posts the
+ * kickoffs, marked with the line under which kickoffs sent later carry the message. It is the worker's next
+ * prompt, as it was written, and is no chat message. Anybody else's post with that mark is one.
+ */
+export function userMessage(ev: MattermostWsEvent, sender: string | undefined, target_agent: string, observed_at: number): UEM | null {
+  if (!sender || ev.event !== "posted" || ev.data?.channel_type === "D") return null;
+  const post = parsePostMaybe(ev.data?.post);
+  const heading = post?.props?.agensh_tell;
+  if (!post || typeof heading !== "string" || !heading.trim()) return null;
+  if (sameAccount(ev.data?.sender_name, sender)) {
+    return {
+      event_id: `user-message:${post.id}`, source: "system", target_agent, kind: USER_MESSAGE, summary: post.message,
+      observed_at, interrupts: true, posted_at: post.create_at, raw: { prompt: true, heading: oneLine(heading), post_id: post.id },
+    };
+  }
+  return null;
+}
+
+/**
+ * A new message to this worker that interrupts its turn, where the run has those (DIRECT_MESSAGES=interrupt): a direct
+ * message, or a post in a channel that mentions the worker by its slot, by its `account` or with everyone, of another
+ * worker's or the user's. It is kept as it was written, and is not shown during a turn. What the run posts as the
+ * administrator (`sender`), whose account is the user's, is marked and interrupts nobody: a skill's posts, and the
+ * kickoffs, which are kept as they were written too.
+ */
+export function peerMessage(uem: UEM, ev: MattermostWsEvent, sender: string | undefined, account: string): UEM {
+  const post = parsePostMaybe(ev.data?.post);
+  if (!sender || !post || ev.event !== "posted") return uem;
+  const administrators = sameAccount(ev.data.sender_name, sender), direct = ev.data.channel_type === "D";
+  const summary = `${ev.data.sender_name ?? post.user_id} in ${direct ? "DM" : channelLabel(ev)}: ${written(post)}`;
+  if (administrators && post.props?.agensh_run) return direct ? { ...uem, summary } : uem;
+  if (!direct && !addresses(post.message, [uem.target_agent, account, ...EVERYONE])) return uem;
+  // Under one ID also when it was edited before a catch-up read it.
+  return { ...uem, event_id: `mattermost:post:${post.id}:0`, interrupts: true, posted_at: post.create_at, summary };
+}
+
+const EVERYONE = ["all", "channel", "here"];
+
+/**
+ * Whether a post mentions one of `names` with an @, as the chat finds mentions: not in code, in a link, or where a
+ * longer name begins. In a quoted block, where the chat finds them too, somebody repeats what was said: none is there.
+ */
+export function addresses(text: string, names: string[]): boolean {
+  let fence = "", code = true, list = false;        // `code`: whether an indented line would be code here
+  const prose = text.split("\n").map((line) => {
+    if (!fence && /^ {0,3}>/.test(line)) return "";   // a code block that a quotation begins ends with it
+    const mark = /^[\s>*+-]*(`{3,}|~{3,})\s*([^`]*)$/.exec(line);
+    if (fence) {
+      if (mark && !mark[2] && mark[1]!.startsWith(fence)) fence = "";
+      return "";
+    }
+    if (mark) fence = mark[1]!;
+    if (fence) return "";
+    if (!line.trim()) code = true;
+    else if (/^( {4}|\t)/.test(line)) {
+      if (code && !list) return "";
+    } else {
+      code = false;
+      list = /^\s*([*+-]|\d+[.)])\s/.test(line) || (list && /^\s/.test(line));
+    }
+    return line;
+  }).join("\n")
+    .replace(/(?<![\\`])(`+)(?!`)(?:(?!\n\s*\n)[^])*?(?<!`)\1(?!`)/g, " ")
+    .replace(/!?\[[^\]\n]*\]\([^)\n]*\)|\b(?:https?|ftp):\/\/[^\s<`]+|(?<![^\s(*_~])www\.[^\s<`]+/gi, " ");
+  const name = names.map((one) => one.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  return new RegExp(`(?<![\\p{L}\\p{N}@:._-])[:._-]*@(?:${name})[:._-]*(?![\\p{L}\\p{N}@:._-])`, "iu").test(prose);
+}
+
+function sameAccount(a: string | undefined, b: string): boolean {
   const norm = (s: string) => s.replace(/^@/, "").trim().toLowerCase();
-  return typeof data?.sender_name === "string" && norm(data.sender_name) === norm(match.sender);
+  return typeof a === "string" && norm(a) === norm(b);
 }
 
 export function isSystemPost(ev: MattermostWsEvent): boolean {
@@ -89,6 +166,12 @@ export function isSystemPost(ev: MattermostWsEvent): boolean {
   }
 }
 
+/** What a channel is called in a prompt. */
+export function channelLabel(ev: MattermostWsEvent): string {
+  return "#" + (ev.data?.channel_display_name || ev.data?.channel_name || parsePostMaybe(ev.data?.post)?.channel_id
+    || ev.broadcast?.channel_id || "?");
+}
+
 export function mattermostEventToUEM(
   ev: MattermostWsEvent,
   target_agent: string,
@@ -99,19 +182,13 @@ export function mattermostEventToUEM(
   }
   const kind = mapKind(ev);
   const post = parsePostMaybe(ev.data?.post);
-  const channelLabel =
-    ev.data?.channel_display_name ||
-    ev.data?.channel_name ||
-    post?.channel_id ||
-    ev.broadcast?.channel_id ||
-    "?";
   const sender = ev.data?.sender_name || post?.user_id || "?";
   const summary = renderSummary({
     kind,
     sender,
     channel_type: ev.data?.channel_type,
-    channelLabel,
-    text: post?.message,
+    channelLabel: channelLabel(ev),
+    text: post ? written(post) : undefined,
     malformed: ev.data?.post !== undefined && post === null,
   });
   const post_id = post?.id ?? `seq-${ev.seq}`;
@@ -160,7 +237,7 @@ export function mentions(text: string, agent: string): boolean {
 }
 
 /**
- * Inline context for Mattermost events (EVENT_CONTEXT=inline): a reply says which
+ * Inline context for Mattermost events (EVENT_CONTEXT=inline, and a post that interrupts): a reply says which
  * thread it belongs to and how that thread started; a long channel post names its
  * post id so the worker can read the rest.
  */
@@ -177,7 +254,7 @@ export function withThreadContext(
     const start = root ? `${root.author}: "${oneLine(root.message, 120)}"` : "an earlier post";
     parts.push(`(reply in the thread of post ${post.root_id}, started by ${start})`);
   }
-  return parts.length > 1 ? { ...uem, summary: parts.join(" ") } : uem;
+  return parts.length > 1 ? { ...uem, summary: parts.join(" "), ...(uem.interrupts ? { reply: parts[1] } : {}) } : uem;
 }
 
 // DM classification also determines eligibility for mid-turn notice delivery.
@@ -259,7 +336,7 @@ interface SummaryArgs {
 
 function renderSummary(a: SummaryArgs): string {
   const isDM = a.channel_type === "D" || a.kind === "dm";
-  const where = isDM ? "DM" : `#${a.channelLabel}`;
+  const where = isDM ? "DM" : a.channelLabel;
   const body = a.malformed
     ? "(malformed post payload)"
     : oneLine(a.text ?? "(no text)");

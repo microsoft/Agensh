@@ -1,7 +1,7 @@
 /** Maintain a token-authenticated Mattermost WebSocket and reconnect with jitter. */
 import WebSocket from "ws";
 import type { MattermostWsEvent } from "./notification.ts";
-import { sleep } from "../../runtime.ts";
+import { sleep, STABLE_CONNECTION_MS } from "../../runtime.ts";
 
 export interface MattermostWSOptions {
   baseUrl: string;
@@ -22,13 +22,14 @@ export class MattermostWS {
     const cap = 30_000;
     let backoff = initial;
     while (!signal.aborted) {
+      const began = performance.now();
       try {
         await this.connectOnce(signal);
-        backoff = initial;
       } catch (e) {
         this.opts.onError?.(e);
       }
       if (signal.aborted) break;
+      if (performance.now() - began >= STABLE_CONNECTION_MS) backoff = initial;
       const jitter = backoff * (0.75 + Math.random() * 0.5);
       await sleep(Math.min(jitter, cap), signal);
       backoff = Math.min(backoff * 2, cap);

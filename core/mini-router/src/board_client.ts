@@ -6,6 +6,8 @@ const BOARD_READ_TIMEOUT_MS = 30_000;
 
 export interface BoardClientOpts {
   baseUrl?: string;
+  /** What the run's board takes a request with (BOARD_TOKEN). */
+  token?: string;
   agent: string;
   boardIds: string[];
   log?: (level: "info" | "warn" | "error", msg: string, err?: unknown) => void;
@@ -13,12 +15,14 @@ export interface BoardClientOpts {
 
 export class BoardClient {
   private readonly baseUrl?: string;
+  private readonly headers: Record<string, string>;
   private readonly agent: string;
   private readonly boardIds: string[];
   private readonly log: (level: "info" | "warn" | "error", msg: string, err?: unknown) => void;
 
   constructor(opts: BoardClientOpts) {
     this.baseUrl = opts.baseUrl?.replace(/\/+$/, "") || undefined;
+    this.headers = opts.token ? { "X-Board-Token": opts.token } : {};
     this.agent = opts.agent;
     this.boardIds = opts.boardIds.filter(Boolean);
     this.log = opts.log ?? (() => {});
@@ -59,10 +63,10 @@ export class BoardClient {
         "peers may already have recorded facts, dead ends and fixes you cannot see " +
         "here. Publish what you find as usual; retry failed writes once the board recovers."
       : anyContent
-        ? "\n\nThe entries above are verified notes published by your team. " +
+        ? "\n\nThe entries above are notes published by your team. " +
           "Read them BEFORE acting: do not re-derive a FACT someone already " +
           "established, do not repeat a path recorded as FAIL, and check " +
-          "PATCH_SUMMARY entries before proposing your own fix."
+          "UPDATE_SUMMARY entries before starting your own work."
         : "\n\nNo unread shared notes. Whatever you discover this turn is " +
           "what your peers will see, so publish concrete findings rather than plans.";
     return blocks.join("\n\n") + guidance + "\n==== END SHARED CONTEXT ====\n";
@@ -77,7 +81,7 @@ export class BoardClient {
       `&boards=${encodeURIComponent(this.boardIds.join(","))}` + (fresh ? "&fresh=true" : "");
     try {
       const res = await fetch(`${this.baseUrl}/snapshot${qs}`,
-        { method: "GET", signal: AbortSignal.timeout(BOARD_READ_TIMEOUT_MS) });
+        { method: "GET", headers: this.headers, signal: AbortSignal.timeout(BOARD_READ_TIMEOUT_MS) });
       if (res.ok) {
         const body = (await res.json()) as {
           boards?: Record<string, { rendered?: string }>;
@@ -98,7 +102,8 @@ export class BoardClient {
         const url =
           `${this.baseUrl}/board/${encodeURIComponent(boardId)}/read` +
           `?viewer=${encodeURIComponent(this.agent)}`;
-        const res = await fetch(url, { method: "GET", signal: AbortSignal.timeout(BOARD_READ_TIMEOUT_MS) });
+        const res = await fetch(url,
+          { method: "GET", headers: this.headers, signal: AbortSignal.timeout(BOARD_READ_TIMEOUT_MS) });
         if (res.ok) {
           const body = (await res.json()) as { rendered?: string };
           out.set(boardId, body.rendered ?? "");

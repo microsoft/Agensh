@@ -1,6 +1,10 @@
 /** Shared error formatting and abort-aware delays for router background loops. */
 import { setTimeout as delay } from "node:timers/promises";
 
+/** How long a listener's connection lasts for the wait before the next one to start over: a server that accepts a
+ * connection and ends it at once is asked again later each time, as one that refuses it is. */
+export const STABLE_CONNECTION_MS = 30_000;
+
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   try {

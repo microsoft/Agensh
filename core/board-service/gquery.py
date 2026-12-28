@@ -1,11 +1,11 @@
-# Parse board-grep expressions into a small tree and parameterized SQL.
+# Parse board-grep expressions into a small tree and parameterized SQL (SQLite).
 # '&' binds tighter than '|'; parentheses group terms. Term edges are trimmed;
 # spaces inside a term remain literal, and a backslash makes the next character
 # part of the term (\& \| \( \) \\).
 
 from __future__ import annotations
 
-from typing import Any, Callable, List, Tuple
+from typing import Any, List, Tuple
 
 _SPECIAL = "|&()"
 # Groups nest at most this deep: deeper is no search anybody means, and would exhaust the parser's stack.
@@ -116,15 +116,16 @@ def count_terms(node: Any) -> int:
     return sum(count_terms(c) for c in node[1])
 
 
-def compile_sql(node: Any, lit: Callable[[str], str]) -> Tuple[str, List[Any]]:
-    # Operators come from the parser; user terms are returned as bound parameters.
+def compile_sql(node: Any) -> Tuple[str, List[Any]]:
+    # Operators come from the parser; user terms are returned as bound parameters. A term matches where the
+    # content holds it, whatever the case of either (the store's agensh_contains).
     if node[0] == "term":
-        return "content LIKE %s ESCAPE '\\\\'", [lit(node[1])]
+        return "agensh_contains(content, ?) = 1", [node[1]]
     joiner = " AND " if node[0] == "and" else " OR "
     frags: List[str] = []
     params: List[Any] = []
     for child in node[1]:
-        f, p = compile_sql(child, lit)
+        f, p = compile_sql(child)
         frags.append(f)
         params.extend(p)
     return "(" + joiner.join(frags) + ")", params

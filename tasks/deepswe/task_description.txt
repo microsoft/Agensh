@@ -1,0 +1,15 @@
+DeepSWE task: ${TASK}
+Repository: ${REPOSITORY}
+Base commit: ${BASE_COMMIT}
+
+${INSTRUCTION}
+
+- Workspace: your own checkout of the team's repository, which starts at the base commit. It began as a copy of the task
+  environment's own checkout, `/app`: what is installed and built there and not committed (dependencies, build output) is in
+  yours too, and the packages that the environment installed from `/app` in development mode are taken from yours in your
+  sessions. `/app` itself stays at the base commit and is not to be changed. The toolchains and their caches are shared.
+- There is no Internet access. Do not look for reference solutions or upstream fixes.
+- The submission is the difference between the base commit and `main` at the end, and is graded with hidden tests. Tests
+  that you write go to the branch `new_test`, which you share, and not to `main`; the repository's own test inputs stay as
+  they are.
+- Wall-clock budget: ${BUDGET}.

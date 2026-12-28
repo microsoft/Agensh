@@ -1,10 +1,11 @@
-"""The progress digest: for a run with a human owner (the parameter `human`), a periodic summary in the task
-channel that mentions the owner: the PRs merged since the last digest, the open issues and PRs, the board's
-new entries, the model tokens used, and any lines the task adds (its CI's verdict on main, say). Each digest
-is also kept in the run's skills directory (`digests/`).
+"""The progress digest: a periodic summary in the task channel, which mentions the run's human owner when it
+has one (the parameter `human`): the PRs merged since the last digest (the run's first: since the run began),
+the open issues and PRs, the board's new entries, the model tokens used, and any lines the task adds (its CI's
+verdict on main, say). Each digest is also kept in the run's skills directory (`digests/`).
 
-The message is the prompt `progress_digest` (${OWNER}, ${TIME}, ${LINES}): the skill's own text is at the
-end of this file, and a task may have its own.
+The message is the prompt `progress_digest` (${MENTION}, ${OWNER}, ${TIME}, ${LINES}): the skill's own text is
+at the end of this file, and a task may have its own. ${MENTION} is `@<owner> `, or nothing for a run without
+an owner.
 """
 
 from __future__ import annotations
@@ -30,12 +31,12 @@ def register_progress_digest(
     every: float = hours(1),
     lines: Callable[[SkillContext], list[str]] | None = None,
 ) -> None:
-    """Register the periodic digest for the human owner (the run's parameter `human`). `lines` gives the task's
-    own lines of a digest.
+    """Register the periodic digest, which mentions the human owner when the run has one (its parameter
+    `human`). `lines` gives the task's own lines of a digest.
 
     Prompt: `progress_digest`."""
     config.prompt_defaults(PROMPTS)
-    config.param('progress_digest_enabled', enabled, description='Post periodic progress digests for the human owner')
+    config.param('progress_digest_enabled', enabled, description='Post periodic progress digests in the task channel')
     config.param('progress_digest_every', every, description='Seconds between progress digests (0 disables)')
     config.param('human', '', description='The human owner (empty = fully autonomous)')
     config.state(progress_digest_since=0.0)
@@ -70,7 +71,7 @@ def register_progress_digest(
             out.append(f'- Board: not available ({error})')
         else:
             recent = [e for e in entries if float(e.get('ts') or (e.get('at_ms', 0) / 1000.0)) > since_ts]
-            counts = {kind: sum(1 for e in recent if e.get('type') == kind) for kind in ('PATCH_SUMMARY', 'FAIL', 'FACT')}
+            counts = {kind: sum(1 for e in recent if e.get('type') == kind) for kind in ('UPDATE_SUMMARY', 'FAIL', 'FACT')}
             out.append('- Board: ' + ', '.join(f'{n} {kind}' for kind, n in counts.items()))
         used = total_tokens(ctx.usage())
         # The token budget's limit, when the run has one (the token_budget skill's max_model_tokens).
@@ -85,16 +86,18 @@ def register_progress_digest(
         name='progress_digest',
         group='progress_digest',
         serial=True,
-        enabled=lambda cfg: (bool(cfg.get('progress_digest_enabled')) and bool(str(cfg.get('human') or '').strip())
-                             and float(cfg.get('progress_digest_every') or 0) > 0),
+        enabled=lambda cfg: bool(cfg.get('progress_digest_enabled')) and float(cfg.get('progress_digest_every') or 0) > 0,
     )
     def _progress_digest(ctx: SkillContext) -> None:
-        """Post a progress digest to the task channel, mentioning the human owner, and keep a copy."""
+        """Post a progress digest to the task channel, mentioning the human owner if there is one, and keep a copy."""
         human = str(ctx.params.get('human') or '').strip()
-        since_ts = float(ctx.state.get('progress_digest_since') or 0.0)
-        text = ctx.prompt('progress_digest', OWNER=human, TIME=time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime()),
+        # A run's first digest begins at the run's start: what the task's earlier runs merged and noted is
+        # not new.
+        since_ts = float(ctx.state.get('progress_digest_since') or ctx.run_config.start_ms / 1000.0)
+        text = ctx.prompt('progress_digest', MENTION=f'@{human} ' if human else '', OWNER=human,
+                          TIME=time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime()),
                           LINES='\n'.join(digest_lines(ctx, since_ts))).rstrip('\n')
-        ctx.state['progress_digest_since'] = time.time() if ctx.run_config.start_ms > 0 else ctx.now
+        ctx.state['progress_digest_since'] = time.time()
         ctx.save_state()
         try:
             directory = ctx.run_config.directory / 'digests'
@@ -109,5 +112,5 @@ def register_progress_digest(
 # config.prompt) takes the place of one.
 
 PROMPTS = {
-    'progress_digest': '@${OWNER} **Progress digest** (${TIME})\n${LINES}\n',
+    'progress_digest': '${MENTION}**Progress digest** (${TIME})\n${LINES}\n',
 }
