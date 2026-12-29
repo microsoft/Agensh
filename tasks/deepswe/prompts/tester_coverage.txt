@@ -1,0 +1,18 @@
+# This assignment: establish task coverage
+
+The workers' implementation is not available to you; `${REPOSITORY}` is the repository
+at the base commit.
+
+In the next ${MINUTES} minutes, establish broad coverage of the behavior the task
+describes: its functions, options, formats, normal and unusual outputs, and
+errors. Your suite keeps the cases of the earlier assignments, if any:
+keep its useful cases and add what it does not cover yet. Write representative
+cases, including empty/minimal inputs, boundaries, malformed
+data, and option ordering/interactions. Vary test shapes rather than using
+one fixed pattern. Add corner and bounded stress cases for the functions the
+task describes.
+
+Write cases and their test files, and run them (new behavior should fail on the base commit).
+The system releases your suite ${RELEASES}; at the next release it takes the
+suite as it is and this assignment ends. Keep inputs and workloads bounded and
+the suite ready for every release.

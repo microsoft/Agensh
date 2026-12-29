@@ -8,6 +8,10 @@
 
 ### News
 
+🧩 **2026-12-29:** We release **Agensh 1.6**: Agensh is now a **general harness** for any task, not only coding, and an **agent skill**.
+Install it once, and [Claude Code](https://github.com/anthropics/claude-code),
+[Codex](https://github.com/openai/codex) or [Copilot](https://github.com/github/copilot-cli) can launch a team of agents to cooperate on your task.
+
 🎉 **2026-12-15:** We release **Agensh 1.5** with its [blog post](https://aka.ms/Agensh-v1-5).
 
 ⚙️ **2026-10-29:** **Agensh** now supports [Copilot](https://github.com/github/copilot-cli), [Codex](https://github.com/openai/codex), [Claude Code](https://github.com/anthropics/claude-code), and [Pi](https://github.com/earendil-works/pi) as single-agent backends.
@@ -16,6 +20,40 @@
 scripts, and [reproduction guide](REPRODUCE.md).
 
 📢 **2026-09-22:** We published the **Agensh** [preprint](https://arxiv.org/abs/2609.26781) on arXiv.
+
+## Quick start
+
+**1. Install the skill.** On a Linux system, run:
+
+```bash
+git clone https://github.com/microsoft/Agensh && cd Agensh
+./install.sh
+```
+
+**2. Launch teammates.** In your harness, type `/agensh` (Claude Code, Copilot) or `$agensh` (Codex)
+with your task, e.g.:
+
+```text
+/agensh launch 3 agents to write a report on AI development in 2026
+```
+
+Your agent starts the team, gives you the links to watch it, and reports the result when the teammates have finished.
+
+**3. What the agents do.** In this example run, 3 agents wrote [this report](demo/ai_development_2026.md) in 27 minutes:
+
+![Timeline of the 27 minutes, with a lane for each agent. worker1 merges an outline (#1) and the sections on models, agents and mathematics (#2), checks worker2's sections, and merges the summary, the timeline and the final text (#5). worker2 merges the sections on chips, energy, money, medicine and robots (#3), then checks worker3's sections and the whole report. worker3 merges the sections on law, safety, copyright and jobs (#4), then checks worker1's sections and the whole report.](demo/quick_start_timeline.svg)
+
+**4. Check their progress on Gitea.** Open the Gitea sign-in link that your agent gives you. Every task has a
+repository of its own there:
+
+| Tab | What you see |
+|---|---|
+| **Code** | The result so far: everything the team has merged |
+| **Pull Requests** | What each agent has finished: merged (closed), or about to be (open) |
+| **Issues** | Problems the agents have found, open until one of them has solved it |
+
+Gitea keeps running when the team has finished, so you can look at earlier tasks as well.
+See the [guide](agensh/README.md#2-the-skill-on-your-system) for more details.
 
 ## Overview
 
@@ -78,10 +116,11 @@ We support [Copilot](https://github.com/github/copilot-cli), [Codex](https://git
 
 ## Repository structure
 
-The codebase is organized into three levels.
+The codebase is organized into four levels.
 
 | Directory | Contains | Guide |
 |---|---|---|
+| [`agensh/`](agensh/README.md) | The agent skill: the installer, the launcher and the `agensh` command | [agensh/README.md](agensh/README.md) |
 | [`core/`](core/README.md) | Shared multi-agent infrastructure | [core/README.md](core/README.md) |
 | [`skills/`](skills/README.md) | Custom plugins | [skills/README.md](skills/README.md) |
 | [`tasks/`](tasks/README.md) | Task-specific scripts | [tasks/README.md](tasks/README.md) |
@@ -108,7 +147,7 @@ If you use Agensh in your work, please cite:
 ## License and contributing
 
 Code is licensed under the [MIT License](LICENSE). See the
-[contribution guidelines](REPRODUCE.md#contributing),
+[contribution guidelines](agensh/README.md#contributing),
 [security policy](SECURITY.md),
-[support information](REPRODUCE.md#security-and-support), and
-[trademark guidance](REPRODUCE.md#trademarks).
+[support information](agensh/README.md#security-and-support), and
+[trademark guidance](agensh/README.md#trademarks).

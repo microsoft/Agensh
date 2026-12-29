@@ -1,18 +1,33 @@
-# The root build context is used by core/agent/Dockerfile and by the benchmark worker
-# image built on it (tasks/deepswe/docker/Dockerfile).
-# Include their source inputs; local credentials, results and media stay outside. Files only: a pattern that
-# names a directory (`!core/`) would take in everything below it, whatever the lines after it say.
-**
-!core/agent/Dockerfile
-!core/agent/Dockerfile.base
-!core/agent/*.py
-!core/agent/*.sh
-!core/agent/copilot/*.sh
-!core/agent/pi/*.py
-!core/agent/codex/*.py
-!core/agent/claude/*.py
-!core/agent/config/*.json
-!core/agent/config/*.tmpl
-!core/agent/mcp/*.cjs
-!core/common/run_control.py
-!tasks/deepswe/docker/*.sh
+# The build context of a benchmark's team image (tasks/<benchmark>/docker/Dockerfile): the tree a team runs
+# on, and nothing else that is beside it (local credentials, results, notes, other checkouts). tasks/common/host.py
+# (tree_digest) reads it too: a line is `!<part of the tree>` or `**/<name>`.
+*
+!agensh
+!bin
+!core
+!skills
+!tasks
+!install.sh
+!README.md
+!LICENSE
+# Below them: credentials, downloaded tasks, caches and what is built.
+**/.env
+**/.env.*
+**/*.env
+**/*.env.*
+**/*.pem
+**/*.local.json
+**/*.local.yaml
+**/_gen_prod.*.yml
+**/_gen-prod.*.yml
+**/*.key
+**/.claude
+**/.deepswe
+**/*.log
+**/node_modules
+**/dist
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.pyd
+**/.venv

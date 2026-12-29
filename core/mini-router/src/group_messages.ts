@@ -9,10 +9,10 @@ import type { EventRow, UEMLike } from "./state.ts";
 
 // Keep SQL selection aligned with isGroupMessage(), including edits and deletions.
 export const GROUP_CHAT_SQL = `COALESCE(source = 'mattermost' AND (
-  JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kind')) IN ('post', 'group')
-  OR (JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kind')) IN ('post_edited', 'post_deleted')
-      AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.raw.data.channel_type')) IN ('O', 'P', 'G'))
-), FALSE)`;
+  json_extract(payload, '$.kind') IN ('post', 'group')
+  OR (json_extract(payload, '$.kind') IN ('post_edited', 'post_deleted')
+      AND json_extract(payload, '$.raw.data.channel_type') IN ('O', 'P', 'G'))
+), 0)`;
 
 export function isGroupMessage(payload: UEMLike): boolean {
   if (payload.source !== "mattermost") return false;
@@ -22,20 +22,55 @@ export function isGroupMessage(payload: UEMLike): boolean {
     && ["O", "P", "G"].includes(raw?.data?.channel_type ?? "");
 }
 
-function messageText(payload: UEMLike): string {
+/** Whether a post counts among the 32: a message that interrupts is always shown, but what came before it in its
+ *  channel is as any post (EventStore.messages). */
+function isBacklog(payload: UEMLike): boolean {
+  return isGroupMessage(payload) && (payload.interrupts !== true || payload.earlier === true);
+}
+
+/** The account that wrote a chat message, with the @. */
+export function messageSender(payload: UEMLike): string {
+  return String((payload.raw as { data?: { sender_name?: string } } | undefined)?.data?.sender_name ?? "?");
+}
+
+/** A chat message as it was written, with what is attached to it. */
+export function messageText(payload: UEMLike): string {
+  const post = chatPost(payload);
+  return typeof post.message === "string" ? written(post) : String(payload.summary ?? "");
+}
+
+/** A post's text; then its attachments, and its files, each with the command that gets it (a worker has no tool for that). */
+export function written(post: object): string {
+  const { message, metadata, props } = post as {
+    message?: string; metadata?: { files?: { id: string; name?: string; size?: number }[] };
+    props?: { attachments?: { title?: string; text?: string; fallback?: string; fields?: { title?: string; value?: unknown }[] }[] };
+  };
+  const attachments = Array.isArray(props?.attachments) ? props.attachments : [], files = metadata?.files ?? [];
+  return [message, ...attachments.map((one) => [one?.title, one?.text ?? one?.fallback,
+    ...(one?.fields ?? []).map((field) => `${field.title ?? ""}: ${String(field.value ?? "")}`)].filter(Boolean).join("\n")),
+  ...files.map((file) => `[attached file ${file.name} (${file.size} bytes): curl -H "Authorization: Bearer $MATTERMOST_TOKEN" `
+    + `${(process.env.MATTERMOST_HOST ?? "").replace(/\/+$/, "")}/api/v4/files/${file.id}]`)].filter(Boolean).join("\n\n");
+}
+
+/** The channel a chat message is in, and when it was written, or edited or deleted when it says that. */
+export function messagePlace(payload: UEMLike): { channel: string; at: number } {
+  const post = chatPost(payload);
+  const times = [post.create_at, ...(payload.kind === "post" || payload.kind === "group" ? [] : [post.edit_at, post.delete_at])];
+  return { channel: String(post.channel_id ?? ""), at: Math.max(...times.map((time) => Number(time) || 0)) };
+}
+
+function chatPost(payload: UEMLike): Record<string, unknown> {
   const raw = payload.raw as { data?: { post?: string } } | undefined;
-  if (typeof raw?.data?.post === "string") {
-    try {
-      const post = JSON.parse(raw.data.post) as { message?: unknown };
-      if (typeof post.message === "string") return post.message;
-    } catch {   }
+  try {
+    return (JSON.parse(raw?.data?.post ?? "") as Record<string, unknown> | null) ?? {};
+  } catch {
+    return {};
   }
-  return String(payload.summary ?? "");
 }
 
 export async function groupMessagePayloads(batch: EventRow[], directory: string, username: string): Promise<UEMLike[]> {
   const limit = 32;
-  const messages = batch.filter((row) => isGroupMessage(row.payload));
+  const messages = batch.filter((row) => isBacklog(row.payload));
   if (messages.length <= limit) return batch.map((row) => row.payload);
   const earlier = messages.slice(0, -limit);
   const latest = new Set(messages.slice(-limit).map((row) => row.id));
@@ -75,5 +110,5 @@ export async function groupMessagePayloads(batch: EventRow[], directory: string,
       + `You are mentioned ${count} times in the earlier messages. Search the file for "${handle}" to find your mentions.`,
     raw: { path, total: messages.length, earlier: earlier.length, mentions: count, username },
   };
-  return [notice, ...batch.filter((row) => !isGroupMessage(row.payload) || latest.has(row.id)).map((row) => row.payload)];
+  return [notice, ...batch.filter((row) => !isBacklog(row.payload) || latest.has(row.id)).map((row) => row.payload)];
 }

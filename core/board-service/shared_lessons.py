@@ -1,46 +1,38 @@
-# Maintain the recent shared-context view: typed notes, expiring claims,
-# patch status, conservative deduplication and prompt/lifecycle rendering.
-# Complete history is retained separately in MySQL by main.py.
+# Maintain the recent shared-context view: typed notes, the claims that stand,
+# summary status, folding of notes that say the same, and prompt/lifecycle rendering.
+# Complete history is retained separately in the task's database by main.py.
 
 from __future__ import annotations
 
 import asyncio
 import json
-import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VALID_TYPES = ("FACT", "OBSERVED", "FAIL", "CLAIM", "PATCH_SUMMARY", "SUGGESTION", "ONBOARD", "RETIRE")
+VALID_TYPES = ("FACT", "OBSERVED", "FAIL", "CLAIM", "UPDATE_SUMMARY", "SUGGESTION", "ONBOARD", "RETIRE")
+# The type of the row that says a note is gone: not one a note can have.
+DELETED = "DELETED"
 MAX_CONTENT_CHARS = 100
-MAX_PATCH_SUMMARY_CHARS = 300
+MAX_UPDATE_SUMMARY_CHARS = 300
 # A suggested improvement in an area owned by others.
 MAX_SUGGESTION_CHARS = 300
 MAX_BOARD_ENTRIES = 2000
 
 
 def content_cap(type: str) -> int:
-    if type == "PATCH_SUMMARY":
-        return MAX_PATCH_SUMMARY_CHARS
+    if type == "UPDATE_SUMMARY":
+        return MAX_UPDATE_SUMMARY_CHARS
     if type == "SUGGESTION":
         return MAX_SUGGESTION_CHARS
     return MAX_CONTENT_CHARS
 
 
-DEFAULT_CLAIM_TTL_SECONDS = 3600
-
 _NONE_TOKENS = ("(none)", "none", "-", "—")
-_PATCH_SUMMARY_WEAK_EVIDENCE = (
-    "pending", "not verified", "unverified", "should", "will verify",
-    "to be verified", "tbd", "looks", "seems",
-)
-_PATCH_SUMMARY_SOLID_EVIDENCE_RE = re.compile(
-    r"\b(pass(?:ed|es)?|verified|confirmed|no longer|now returns|now produces)\b",
-    re.IGNORECASE,
-)
 
 
-def parse_patch_summary_field(content: str, field_name: str) -> Optional[str]:
+def parse_summary_field(content: str, field_name: str) -> Optional[str]:
+    """A field of a note written as fields (`files= | idea= | evidence=`, `change= | evidence=`)."""
     prefix = field_name.lower() + "="
     for part in str(content or "").split("|"):
         s = part.strip()
@@ -55,12 +47,19 @@ class SharedLessonsError(ValueError):
 class SharedLessons:
 
 
-    def __init__(self, task_id: str):
+    def __init__(self, task_id: str, editable: bool = False):
         self.task_id = task_id
+        # Whether the agents can change and delete notes: each is then shown with its label, by which they do.
+        self.editable = editable
         self._entries: List[Dict[str, Any]] = []
         self._lock = asyncio.Lock()
         self._start_time = time.time()
-        self._render_counts: Dict[Tuple[Any, str], int] = {}
+        self._render_counts: Dict[Tuple, int] = {}
+        # A slot of the team (a thread) is held by one agent after another: a replacement in the same run,
+        # and the workers of every later run of the task. Which holder a note is of is counted here: it
+        # goes up when a holder comes (ONBOARD) or leaves (RETIRE), and for every slot when a run begins.
+        self._holders: Dict[Any, int] = {}
+        self._runs = 0
 
     async def note(self, thread_id: int, type: str, content: str,
                    delegation_id: Optional[int] = None,
@@ -92,9 +91,8 @@ class SharedLessons:
             )
         now_ts = time.time()
         expires_at: Optional[float] = None
-        if type == "CLAIM":
-            ttl = float(ttl_seconds) if ttl_seconds is not None else DEFAULT_CLAIM_TTL_SECONDS
-            expires_at = now_ts + max(0.0, ttl)
+        if type == "CLAIM" and ttl_seconds is not None:
+            expires_at = now_ts + max(0.0, float(ttl_seconds))
         return {
             "ts": now_ts,
             "thread_id": thread_id,
@@ -108,50 +106,58 @@ class SharedLessons:
         async with self._lock:
             self._admit(entry)
 
+    def new_run(self) -> None:
+        """A run of the task begins here: what is written from now on is no holder's of an earlier run."""
+        self._runs += 1
+
     def _admit(self, entry: Dict[str, Any]) -> None:
-        # A work label links an author's patch revisions and subsequent failures. Notes without one are
-        # not linked: each PATCH_SUMMARY stands, and a FAIL invalidates none.
+        # A work label links an author's revisions of a summary and subsequent failures. Notes without one
+        # are not linked: each UPDATE_SUMMARY stands, and a FAIL invalidates none. The author is the agent
+        # that holds the slot, not the slot: a note of the worker that takes a retired one's place, or of
+        # a later run of the task, neither replaces nor invalidates what an earlier holder wrote under
+        # the same label (models choose short ones: `tests`, `docs`).
         type = entry["type"]
         content = entry["content"]
-        if (
-            type == "PATCH_SUMMARY"
-            and self._is_verified_patch_summary_checkpoint(content)
-        ):
-            entry["_verified_checkpoint"] = True
         norm_delegation = entry.get("delegation_id")
         norm_thread = entry["thread_id"]
+        if type == "ONBOARD":
+            self._holders[norm_thread] = self._holders.get(norm_thread, 0) + 1
+        holder = entry["_holder"] = (self._runs, self._holders.get(norm_thread, 0))
+        if type == "RETIRE":
+            self._holders[norm_thread] = self._holders.get(norm_thread, 0) + 1
         if norm_delegation is None:
             self._append(entry)
             return
-        if type == "PATCH_SUMMARY":
+        if type == "UPDATE_SUMMARY":
             fail_count = self._delegation_fail_count(
-                self._entries, norm_thread, norm_delegation
+                self._entries, norm_thread, norm_delegation, holder
             )
             if fail_count:
                 entry["_local_fail_count"] = fail_count
         if type == "FAIL":
-            # A local counterexample invalidates that author's latest matching patch.
+            # A local counterexample invalidates that author's latest matching summary.
             fail_count = self._delegation_fail_count(
-                self._entries, norm_thread, norm_delegation
+                self._entries, norm_thread, norm_delegation, holder
             ) + 1
             for e in reversed(self._entries):
                 if (
-                    e.get("type") == "PATCH_SUMMARY"
+                    e.get("type") == "UPDATE_SUMMARY"
                     and e.get("thread_id") == norm_thread
                     and e.get("delegation_id") == norm_delegation
+                    and e.get("_holder") == holder
                 ):
-                    e.pop("_verified_checkpoint", None)
                     e["_invalidated_by_fail"] = content[:MAX_CONTENT_CHARS]
                     e["_local_fail_count"] = fail_count
                     break
-        if type == "PATCH_SUMMARY":
+        if type == "UPDATE_SUMMARY":
             existing_idx: Optional[int] = None
             for i in range(len(self._entries) - 1, -1, -1):
                 e = self._entries[i]
                 if (
-                    e.get("type") == "PATCH_SUMMARY"
+                    e.get("type") == "UPDATE_SUMMARY"
                     and e.get("thread_id") == norm_thread
                     and e.get("delegation_id") == norm_delegation
+                    and e.get("_holder") == holder
                 ):
                     existing_idx = i
                     break
@@ -164,11 +170,83 @@ class SharedLessons:
                 return
         self._append(entry)
 
+    async def change(self, old: Dict[str, Any], entry: Dict[str, Any]) -> None:
+        async with self._lock:
+            self._change(old, entry)
+
+    def _change(self, old: Dict[str, Any], entry: Dict[str, Any]) -> None:
+        """Put a changed note in the place of what it was, or take a deleted one out (an entry of the type
+        DELETED, which stays for those who have read the note: news). `old` is the note as it was: its `number`,
+        `thread_id`, `type` and who wrote it so (`by`)."""
+        before = next((e for e in self._entries if e.get("_label") == f"G{old['number']}"), None)
+        entry["_versions"] = [*(before or {}).get("_versions", ()), (old["number"], old["by"])]
+        if entry["type"] == DELETED:
+            entry["_was"] = f"{old['thread_id']}'s {old['type']}"
+            self._entries = [e for e in self._entries if e is not before]
+            self._append(entry)
+        else:
+            entry["_holder"] = before.get("_holder") if before else None
+            if entry["type"] == "UPDATE_SUMMARY" and entry.get("delegation_id") is not None:
+                # As a new summary does, it takes the place of its author's other one on the same work.
+                self._entries = [e for e in self._entries if e is before or e.get("type") != "UPDATE_SUMMARY"
+                                 or not self._same_work(e, entry)]
+            if before is None:
+                self._append(entry)
+            else:
+                self._entries = [entry if e is before else e for e in self._entries]
+        if before is not None and before.get("delegation_id") is not None:
+            self._relink(before)
+
+    @staticmethod
+    def _same_work(one: Dict[str, Any], other: Dict[str, Any]) -> bool:
+        return all(one.get(field) == other.get(field) for field in ("thread_id", "delegation_id", "_holder"))
+
+    def _relink(self, note: Dict[str, Any]) -> None:
+        """What an author's FAILs say of their summary on the same work, after one of these was changed or deleted."""
+        linked = [e for e in self._entries if self._same_work(e, note)]
+        fails = [e for e in linked if e.get("type") == "FAIL"]
+        for summary in linked:
+            if summary.get("type") != "UPDATE_SUMMARY":
+                continue
+            written = summary.get("_changed_ts") or summary["ts"]
+            later = [e["content"] for e in fails if e["ts"] >= written]
+            summary["_local_fail_count"] = len(fails)
+            summary["_invalidated_by_fail"] = later[-1] if later else None
+
+    @staticmethod
+    def news(viewer: Any, cursor: int, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """What of `entries` is new to a viewer who has read the board up to `cursor`. A changed note names the
+        version the viewer knows; that a note is deleted is told to those who know it, but for who deleted it."""
+        out = []
+        for e in entries:
+            if int(str(e.get("_label") or "G0")[1:]) <= cursor:
+                continue
+            known = [number for number, by in e.get("_versions", ()) if number <= cursor or by == viewer]
+            if e.get("type") == DELETED and (not known or e.get("thread_id") == viewer):
+                continue
+            out.append(dict(e, _instead_of=known[-1]) if known else e)
+        return out
+
     def _append(self, entry: Dict[str, Any]) -> None:
         self._entries.append(entry)
         if len(self._entries) > MAX_BOARD_ENTRIES:
-            del self._entries[: len(self._entries) - MAX_BOARD_ENTRIES]
+            # The oldest goes, but for a claim that still stands: however long ago it was made, its author is on it.
+            now = time.time()
+            del self._entries[next((number for number, one in enumerate(self._entries)
+                                    if one.get("type") != "CLAIM" or self._is_expired_claim(one, now)), 0)]
 
+
+    def release_claims(self, thread_id: Any, now_ts: Optional[float] = None, but: str = "") -> int:
+        """End the claims of `thread_id` that stand, except the one labelled `but`: nobody is on what they name. How
+        many there were. The notes stay in the history, as every note does."""
+        now = time.time() if now_ts is None else now_ts
+        released = 0
+        for entry in self._entries:
+            if (entry.get("type") == "CLAIM" and entry.get("thread_id") == thread_id and entry.get("_label") != but
+                    and not self._is_expired_claim(entry, now)):
+                entry["_expires_at"] = now - 0.001
+                released += 1
+        return released
 
     @staticmethod
     def _is_expired_claim(entry: Dict[str, Any], now_ts: Optional[float] = None) -> bool:
@@ -180,21 +258,13 @@ class SharedLessons:
         return (now_ts if now_ts is not None else time.time()) > float(exp)
 
 
-    def _is_verified_patch_summary_checkpoint(self, content: str) -> bool:
-        evidence = parse_patch_summary_field(content, "evidence")
-        if not evidence:
-            return False
-        low = evidence.strip().lower()
-        if not low:
-            return False
-        if any(w in low for w in _PATCH_SUMMARY_WEAK_EVIDENCE):
-            return False
-        return bool(_PATCH_SUMMARY_SOLID_EVIDENCE_RE.search(evidence))
-
-
     @staticmethod
-    def _dedupe_key(entry: Dict[str, Any]) -> Tuple[Any, str]:
-        return (entry.get("type"), " ".join(str(entry.get("content", "")).split()))
+    def _dedupe_key(entry: Dict[str, Any]) -> Tuple:
+        # Notes are folded when their text is the same to the letter: a blank may be what a quoted text is about. One
+        # with a detail is not, whose label a reader needs to unfold it, nor one that is to say which note it takes
+        # the place of.
+        label = entry.get("_label") if entry.get("_has_detail") else None
+        return (entry.get("type"), entry.get("content"), label, entry.get("_instead_of"))
 
     @staticmethod
     def _render_count_key(entry: Dict[str, Any]) -> Tuple:
@@ -212,104 +282,67 @@ class SharedLessons:
         entries: List[Dict[str, Any]],
         thread_id: int,
         delegation_id: Optional[int],
+        holder: Any = None,
     ) -> int:
         return sum(
             1 for e in entries
             if e.get("type") == "FAIL"
             and e.get("thread_id") == thread_id
             and e.get("delegation_id") == delegation_id
+            and e.get("_holder") == holder
         )
 
     @staticmethod
-    def _patch_failure_count(entry: Dict[str, Any]) -> int:
+    def _summary_failure_count(entry: Dict[str, Any]) -> int:
         try:
             return max(0, int(entry.get("_local_fail_count", 0) or 0))
         except (TypeError, ValueError):
             return 0
 
 
-    def _patch_status_values(self, entry: Dict[str, Any]) -> List[str]:
-        if entry.get("type") != "PATCH_SUMMARY":
+    def _summary_status_values(self, entry: Dict[str, Any]) -> List[str]:
+        """What happened to a summary since it was written: its author's later FAIL on the same work."""
+        if entry.get("type") != "UPDATE_SUMMARY":
             return []
         status: List[str] = []
-        if entry.get("_verified_checkpoint"):
-            status.append("verified")
         if entry.get("_invalidated_by_fail"):
             status.append("invalidated")
-        fail_count = self._patch_failure_count(entry)
+        fail_count = self._summary_failure_count(entry)
         if fail_count:
             status.append(f"local_failures={fail_count}")
         return status
 
-    def _patch_lifecycle_fields(self, entry: Dict[str, Any]) -> Dict[str, Any]:
-        if entry.get("type") != "PATCH_SUMMARY":
+    def _summary_lifecycle_fields(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        if entry.get("type") != "UPDATE_SUMMARY":
             return {
-                "patch_status": "",
-                "is_verified_checkpoint": False,
+                "summary_status": "",
                 "local_failures": 0,
                 "invalidated_by_fail": False,
                 "invalidated_reason": "",
             }
         return {
-            "patch_status": ",".join(self._patch_status_values(entry)),
-            "is_verified_checkpoint": bool(entry.get("_verified_checkpoint")),
-            "local_failures": self._patch_failure_count(entry),
+            "summary_status": ",".join(self._summary_status_values(entry)),
+            "local_failures": self._summary_failure_count(entry),
             "invalidated_by_fail": bool(entry.get("_invalidated_by_fail")),
             "invalidated_reason": str(entry.get("_invalidated_by_fail", "") or ""),
         }
 
-    _SEM_FILE_RE = re.compile(r"\b([A-Za-z0-9_./\-]+\.py)\b")
-    _SEM_DEFCLASS_RE = re.compile(r"\b(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
-    _SEM_LINE_RE = re.compile(r"(?:\bline\s+(\d+)\b|\.py:(\d+)\b)", re.IGNORECASE)
-    _SEM_ERROR_RE = re.compile(r"\b([A-Z][A-Za-z]*(?:Error|Exception|Warning))\b")
-    _SEM_TEST_RE = re.compile(r"\b(test_[A-Za-z0-9_]+(?:\.py)?(?:::[A-Za-z0-9_:]+)?)\b")
-
-    def _semantic_key(self, entry: Dict[str, Any]) -> Optional[Tuple]:
-        # Require strong code/test anchors before treating distinct prose as duplicate.
-        content = str(entry.get("content", ""))
-        files = tuple(sorted(set(m.group(1) for m in self._SEM_FILE_RE.finditer(content))))
-        syms = tuple(sorted(set(m.group(1) for m in self._SEM_DEFCLASS_RE.finditer(content))))
-        lines_raw = []
-        for m in self._SEM_LINE_RE.finditer(content):
-            for g in m.groups():
-                if g is not None:
-                    try:
-                        lines_raw.append(int(g))
-                    except ValueError:
-                        pass
-        lines = tuple(sorted(set(lines_raw)))
-        errors = tuple(sorted(set(m.group(1) for m in self._SEM_ERROR_RE.finditer(content))))
-        tests = tuple(sorted(set(m.group(1) for m in self._SEM_TEST_RE.finditer(content))))
-
-        has_file, has_sym, has_line = bool(files), bool(syms), bool(lines)
-        has_err, has_test = bool(errors), bool(tests)
-        # A test's name alone is no anchor: two findings about one test are usually two findings.
-        strong = (
-            (has_file and has_sym)
-            or (has_file and has_line)
-            or (has_file and has_test)
-            or (has_err and (has_file or has_line or has_test))
-        )
-        if not strong:
-            return None
-        return (entry.get("type"), files, syms, lines, errors, tests)
-
-
     def _dedupe_entries(self, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        # Combine durable findings; retain individual claims and patch candidates.
+        # Combine durable findings; retain individual claims and summaries.
         non_claims = [e for e in entries
-                      if e.get("type") not in ("CLAIM", "PATCH_SUMMARY", "ONBOARD", "RETIRE")]
+                      if e.get("type") not in ("CLAIM", "UPDATE_SUMMARY", "ONBOARD", "RETIRE")]
         claims_raw = [e for e in entries if e.get("type") == "CLAIM"]
-        patches_raw = [e for e in entries if e.get("type") == "PATCH_SUMMARY"]
+        summaries_raw = [e for e in entries if e.get("type") == "UPDATE_SUMMARY"]
         lifecycle = [e for e in entries if e.get("type") in ("ONBOARD", "RETIRE")]
         deduped: List[Dict[str, Any]] = []
-        index: Dict[Tuple[Any, str], Dict[str, Any]] = {}
+        index: Dict[Tuple, Dict[str, Any]] = {}
         for e in non_claims:
             key = self._dedupe_key(e)
             ts = float(e.get("ts", 0.0))
             if key in index:
                 prior = index[key]
                 prior["_dup"] = prior.get("_dup", 1) + 1
+                prior["_labels"].append(e.get("_label"))
                 prior["_last_ts"] = max(float(prior.get("_last_ts", prior.get("ts", 0.0))), ts)
                 thread_ids = prior.setdefault("_thread_ids", [])
                 tid = e.get("thread_id")
@@ -322,6 +355,7 @@ class SharedLessons:
             else:
                 ee = dict(e)
                 ee["_dup"] = 1
+                ee["_labels"] = [e.get("_label")]
                 ee["_first_ts"] = ts
                 ee["_last_ts"] = ts
                 ee["_thread_ids"] = [e.get("thread_id")]
@@ -329,31 +363,10 @@ class SharedLessons:
                 index[key] = ee
                 deduped.append(ee)
 
-        sem_index: Dict[Tuple, Dict[str, Any]] = {}
-        final: List[Dict[str, Any]] = []
-        for ee in deduped:
-            sk = self._semantic_key(ee)
-            if sk is None:
-                final.append(ee)
-                continue
-            prior = sem_index.get(sk)
-            if prior is None:
-                sem_index[sk] = ee
-                final.append(ee)
-                continue
-            prior["_dup"] = int(prior.get("_dup", 1)) + int(ee.get("_dup", 1))
-            prior["_last_ts"] = max(
-                float(prior.get("_last_ts", prior.get("ts", 0.0))),
-                float(ee.get("_last_ts", ee.get("ts", 0.0))),
-            )
-            for tid in (ee.get("_thread_ids") or []):
-                if tid not in prior.setdefault("_thread_ids", []):
-                    prior["_thread_ids"].append(tid)
-            for did in (ee.get("_delegation_ids") or []):
-                if did not in prior.setdefault("_delegation_ids", []):
-                    prior["_delegation_ids"].append(did)
-
-        for e in claims_raw + patches_raw + lifecycle:
+        # Notes are folded only when they say the same: two notes about one place are two findings, and the
+        # later of them is often the one that corrects the earlier.
+        final: List[Dict[str, Any]] = list(deduped)
+        for e in claims_raw + summaries_raw + lifecycle:
             ee = dict(e)
             ts = float(e.get("ts", 0.0))
             ee.setdefault("_dup", 1)
@@ -388,68 +401,71 @@ class SharedLessons:
 
 
     async def read(self) -> List[Dict[str, Any]]:
-        async with self._lock:
-            snap = list(self._entries)
-        return self._select_entries(snap)
+        return self._select_entries(await self.read_all())
 
     async def read_all(self) -> List[Dict[str, Any]]:
-        # Return the retained memory window; historical search reads MySQL directly.
+        # Return the retained memory window; historical search reads the database directly.
         async with self._lock:
-            return list(self._entries)
+            return [e for e in self._entries if e.get("type") != DELETED]
 
 
     def format_entry_line(self, e: Dict[str, Any], now_ts: float | None = None) -> str:
-        rel_min = (e["ts"] - self._start_time) / 60.0
         etype = e.get("type")
+        head = f"{e['thread_id']}/{etype} {self._minutes(e['ts'])}"
+        if etype == DELETED:
+            return f"[{head}] G{e['_instead_of']}, {e['_was']}" + (f": {e['content']}" if e["content"] else "")
+        if self.editable:
+            head = " ".join(e.get("_labels") or [e["_label"]]) + " " + head
+        if e.get("_changed_by"):
+            head += f", changed by {e['_changed_by']} {self._minutes(e['_changed_ts'])}"
+        if e.get("_instead_of"):
+            head += f", in place of G{e['_instead_of']}"
 
-        if etype == "PATCH_SUMMARY":
-            status = self._patch_status_values(e)
+        if etype == "UPDATE_SUMMARY":
+            status = self._summary_status_values(e)
             status_suffix = f" [status={','.join(status)}]" if status else ""
-            return (
-                f"[{e['thread_id']}/PATCH_SUMMARY +{rel_min:.1f}m] "
-                f"{e['content']}{status_suffix}"
-            )
-
-        if etype == "CLAIM":
-            return f"[{e['thread_id']}/CLAIM +{rel_min:.1f}m] {e['content']}"
+            return f"[{head}] {e['content']}{status_suffix}"
 
         dup = e.get("_dup", 1)
-        suffix = f" (x{dup})" if dup > 1 else ""
-        return f"[{e['thread_id']}/{etype} +{rel_min:.1f}m] {e['content']}{suffix}"
+        suffix = f" (x{dup})" if dup > 1 and etype != "CLAIM" else ""
+        return f"[{head}] {e['content']}{suffix}"
+
+    def _minutes(self, ts: float) -> str:
+        return f"+{(ts - self._start_time) / 60.0:.1f}m"
 
     def format_for_prompt(self, entries: List[Dict[str, Any]], history: bool = False) -> str:
         """The notes under their headings. `history`: notes of the board's whole history (a search), which
-        are as written then: a claim may have expired, a summary been replaced."""
+        are as written then: a claim may stand no more, a summary have been replaced."""
         if not entries:
             return "(no shared lessons yet)"
-        patches = [e for e in entries if e.get("type") == "PATCH_SUMMARY"]
+        summaries = [e for e in entries if e.get("type") == "UPDATE_SUMMARY"]
         claims = [e for e in entries if e.get("type") == "CLAIM"]
         suggestions = [e for e in entries if e.get("type") == "SUGGESTION"]
         durable = [e for e in entries
-                   if e.get("type") not in ("PATCH_SUMMARY", "CLAIM", "SUGGESTION")]
+                   if e.get("type") not in ("UPDATE_SUMMARY", "CLAIM", "SUGGESTION")]
 
         parts: List[str] = []
-        if patches:
+        if summaries:
             parts.append(
-                "[Patch summaries in the board's history — as written then; a later one may replace any of them]"
+                "[Update summaries in the board's history — as written then; a later one may replace any of them]"
                 if history else
-                "[Patch summaries — candidate fixes proposed by peer threads; "
+                "[Update summaries — what peer threads say they finished; "
                 "review BEFORE deciding to submit or to propose your own]"
             )
-            for e in patches:
+            for e in summaries:
                 parts.append(self.format_entry_line(e))
 
         if claims:
-            if patches:
+            if summaries:
                 parts.append("")
-            parts.append("[Claims in the board's history — as made then; many have expired or been released]" if history else
+            parts.append("[Claims in the board's history — as made then; many stand no more]" if history else
                          "[Active claims — peer threads' current targets; pick a different angle if your plan duplicates theirs]")
             now_ts = time.time()
             for e in claims:
                 parts.append(self.format_entry_line(e, now_ts))
 
         if suggestions:
-            if patches or claims:
+            if summaries or claims:
                 parts.append("")
             parts.append("[Suggestions — improvements peers propose for an area owned by others; "
                          "if one is for your area, adopt it or answer its author with why not]")
@@ -457,7 +473,7 @@ class SharedLessons:
                 parts.append(self.format_entry_line(e))
 
         if durable:
-            if patches or claims or suggestions:
+            if summaries or claims or suggestions:
                 parts.append("")
                 parts.append("[Shared lessons]")
             for e in durable:
@@ -466,10 +482,9 @@ class SharedLessons:
 
 
     async def write_lifecycle_summary(self, out_path: Path) -> None:
-        # Export usage and patch-status diagnostics; errors leave the service running.
+        # Export usage and summary-status diagnostics; errors leave the service running.
         try:
-            async with self._lock:
-                snap = list(self._entries)
+            snap = await self.read_all()
             deduped = self._dedupe_entries(snap)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             with out_path.open("w", encoding="utf-8") as f:
@@ -492,7 +507,7 @@ class SharedLessons:
                         "first_rel_s": round(first_ts - self._start_time, 2),
                         "last_rel_s": round(last_ts - self._start_time, 2),
                     }
-                    row.update(self._patch_lifecycle_fields(e))
+                    row.update(self._summary_lifecycle_fields(e))
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 total_render = sum(int(v) for v in self._render_counts.values())
                 ever_rendered = sum(

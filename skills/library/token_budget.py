@@ -1,12 +1,15 @@
 """The token budget: the team's model tokens are counted against a limit. At `token_warn_fraction` of it every
-worker is told to wrap up; when it is spent, the skill asks the task's runner to stop the run (`stop`: pause or
-finalize). A runner that does not act on stop requests keeps going, and its workers' model requests are refused.
+worker is told to wrap up; when it is spent, the skill asks the launcher to end the run (`stop`: with
+`finalize` the run ends as done, with its result, as one that reached its time limit does; with `pause` it
+ends as stopped).
 
-The limit is `max_model_tokens`, else the model proxy's own (the setup field `max_model_tokens`, at which the
-proxy refuses model requests). The tokens are those the proxy counted for the team (its usage ledger: every
-input token, cached ones included, and every output token), the final evaluation's left out. The warning is
-the prompt `budget_warning` (${PERCENT}, ${USED}, ${LIMIT}): the skill's own text is at the end of this file,
-and a task may have its own.
+The tokens are those a model proxy counted for the team (its usage ledger: every input token, cached ones
+included, and every output token), the final evaluation's left out. Only a run whose model calls pass such a
+proxy has them: a benchmark's, whose workers reach the model through core/proxy/model_proxy.py. In a run whose
+workers use the user's own harness directly there is no ledger, and the skill does nothing. The limit is
+`max_model_tokens`, else the proxy's own (at which it refuses model requests). The warning is the prompt
+`budget_warning` (${PERCENT}, ${USED}, ${LIMIT}): the skill's own text is at the end of this file, and a task
+may have its own.
 """
 
 from __future__ import annotations
@@ -49,7 +52,7 @@ def register_token_budget(
     def _token_budget(ctx: SkillContext) -> None:
         """Warn workers at `token_warn_fraction` of the limit; request a clean stop once it is spent."""
         own = int(ctx.params['max_model_tokens'] or 0)
-        # A stack's proxy keeps the limit it started with: once it is known to have none, it is not asked again.
+        # The proxy keeps the limit it started with: once it is known to have none, it is not asked again.
         if own <= 0 and ctx.state.get('token_proxy_limit') == 0:
             return
         usage = ctx.usage()
@@ -68,7 +71,7 @@ def register_token_budget(
             return
         if used >= cap:
             ctx.log(f'token budget spent: {used} of {cap}; requesting {stop}')
-            ctx.request_stop(mode=stop, reason='tokens')
+            ctx.request_stop(mode=stop, reason=f'its token budget is spent ({used} of {cap} tokens)')
             return
         if not ctx.state.get('token_warned') and used >= float(ctx.params['token_warn_fraction']) * cap:
             ctx.state['token_warned'] = True

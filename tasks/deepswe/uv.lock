@@ -9,7 +9,7 @@ resolution-markers = [
 [[package]]
 name = "agensh-deepswe"
 version = "0.1.0"
-source = { editable = "." }
+source = { virtual = "." }
 dependencies = [
     { name = "harbor" },
 ]

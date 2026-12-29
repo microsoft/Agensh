@@ -1,5 +1,7 @@
 /**
- * Use SSE wakeups to fetch Gitea notifications into the durable worker queue.
+ * Use the wakeups of Gitea's event feed to fetch its notifications into the durable worker queue, and
+ * fetch them every minute whatever the feed does: some Giteas let the router open none (a sign-in it
+ * cannot make).
  * Save the source cursor only after ingesting the fetched notifications.
  */
 import {
@@ -30,6 +32,7 @@ export interface GiteaListenerOptions {
 }
 
 const MAX_PAGES = 20;
+const POLL_MS = 60_000;
 // How far apart a thread's change and the comment that made it may be timed by Gitea.
 const CAUSE_WINDOW_MS = 10_000;
 
@@ -119,11 +122,12 @@ export class GiteaListener {
       opts.onError?.(e);
     });
     try {
-      // One fetch at start, then one per wake. A failed fetch is repeated without waiting for
-      // another wake: the frame that announced its notifications will not be sent again.
+      // One fetch at start, then one per wake, and one a minute without a wake. A failed fetch is
+      // repeated without waiting for another wake: the frame that announced its notifications will
+      // not be sent again.
       let failures = 0;
       for (let first = true; !opts.signal.aborted; first = false) {
-        if (!first && failures === 0) await this.waitForWake(opts.signal);
+        if (!first && failures === 0) await this.waitForWake(opts.signal, POLL_MS);
         if (opts.signal.aborted) break;
         try {
           await this.pollOnce();
@@ -147,7 +151,7 @@ export class GiteaListener {
     for (const w of ws) w();
   }
 
-  private waitForWake(signal: AbortSignal): Promise<void> {
+  private waitForWake(signal: AbortSignal, timeoutMs: number): Promise<void> {
     if (this.wakePending) {
       this.wakePending = false;
       return Promise.resolve();
@@ -157,9 +161,13 @@ export class GiteaListener {
       const finish = () => {
         if (done) return;
         done = true;
+        clearTimeout(timer);
         signal.removeEventListener("abort", finish);
+        const index = this.wakers.indexOf(finish);
+        if (index >= 0) this.wakers.splice(index, 1);
         resolve();
       };
+      const timer = setTimeout(finish, timeoutMs);
       this.wakers.push(finish);
       signal.addEventListener("abort", finish, { once: true });
     });

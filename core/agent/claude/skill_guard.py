@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Claude Code's PreToolUse hook for the Skill tool: refuse a skill that would run forked.
+"""Claude Code's PreToolUse hook for the Skill tool: refuse the skill that launches a team, and, where a
+session has the reduced set of tools, a skill that would run forked.
 
-A skill whose frontmatter says `context: fork` runs as a sub-agent. Agensh runs no sub-agents, so
-the hook denies those and lets every inline skill run. Built-in agents are disabled as well
-(config.py), so a fork that names no custom agent fails even where this hook finds no definition."""
+A worker shares the user's Claude Code, and so sees the user's skills, the `agensh` skill among them:
+a worker is a member of a team, and does not launch one.
+A skill whose frontmatter says `context: fork` runs as a sub-agent. The reduced set has no sub-agents
+(config.py), so the hook denies those and lets every inline skill run. Built-in agents are disabled as
+well, so a fork that names no custom agent fails even where this hook finds no definition."""
 
 import json
 import os
@@ -60,7 +63,9 @@ def definitions(roots):
     seen, visited = set(), set()
     for root in roots:
         for directory, names, files in os.walk(root, followlinks=True):
-            parts = Path(directory).parts
+            # Below the root, or the root itself: a repository that lies under a directory of that name
+            # (/home/me/skills/project) is not a tree of skills for it.
+            parts = (Path(root).name, *Path(directory).relative_to(root).parts)
             inside = 'skills' in parts or 'commands' in parts
             try:
                 status = os.stat(directory)
@@ -93,11 +98,23 @@ def forked(skill, roots):
     return None
 
 
+# The skill that launches a team (agensh/skill/SKILL.md): not for a worker of one.
+TEAM_SKILL = 'agensh'
+
+
 def main():
     event = json.load(sys.stdin)
     skill = str((event.get('tool_input') or {}).get('skill') or '')
+    if skill.split(':')[-1] == TEAM_SKILL:
+        json.dump({'hookSpecificOutput': {
+            'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+            'permissionDecisionReason': 'You are a worker of an Agensh team: you do not launch another team. '
+                                        'Do the work yourself, with your peers.'}}, sys.stdout)
+        return
+    if os.environ.get('AGENT_HARNESS_TOOLS') == 'all':
+        return
     config = os.environ.get('CLAUDE_CONFIG_DIR') or str(Path.home() / '.claude')
-    roots = [root for root in dict.fromkeys((config, event.get('cwd') or '', '/app', '/work')) if root and Path(root).is_dir()]
+    roots = [root for root in dict.fromkeys((config, event.get('cwd') or '')) if root and Path(root).is_dir()]
     path = forked(skill, roots) if skill else None
     if path is None:
         return

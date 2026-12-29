@@ -4,7 +4,7 @@
  */
 import type { EventStore } from "../../state.ts";
 import { MattermostWS } from "./ws.ts";
-import { isSelfAuthored, isSystemPost, markUrgentFromHuman, mattermostEventToUEM, mattermostEventTime, withThreadContext, type MattermostWsEvent } from "./notification.ts";
+import { isSelfAuthored, isSystemPost, markUrgentFromHuman, mattermostEventToUEM, mattermostEventTime, peerMessage, userMessage, withThreadContext, type MattermostWsEvent } from "./notification.ts";
 import { readRetryMs, sleep } from "../../runtime.ts";
 
 export interface MattermostListenerOptions {
@@ -16,17 +16,27 @@ export interface MattermostListenerOptions {
   token: string;
   /** The product owner's username; their DMs and mentions are urgent. */
   human?: string;
+  /** The account that posts the kickoffs and the user's messages to the whole team. */
+  kickoffSender?: string;
+  /** Whether a peer's direct message, and a post that mentions the worker, interrupt the turn (peerMessage). */
+  peersInterrupt?: boolean;
   /** "inline": replies carry how their thread started (withThreadContext). */
   eventContext?: string;
   /** Catch-up window, back from the server's clock, when no durable cursor exists yet. */
   initialLookbackMs?: number;
+  /** The longest a catch-up waits before it reads, so that a team's routers do not all read at once. */
+  catchupStaggerMs?: number;
   onIngest?: (insertedCount: number) => void;
+  /** A message that interrupts was stored: it is not to wait for the turn's end. */
+  onMessage?: () => void;
   onError?: (e: unknown) => void;
 }
 
 /** Durable cursor source; the value is a Mattermost server timestamp in milliseconds. */
 export const MATTERMOST_CURSOR_SOURCE = "mattermost";
 export const DEFAULT_INITIAL_LOOKBACK_MS = 10 * 60_000;
+/** The catch-up stagger of a large team; the launcher gives a small team a shorter one. */
+export const DEFAULT_CATCHUP_STAGGER_MS = 30_000;
 /**
  * Each catch-up re-reads this much before the cursor. `since` is exclusive and posts
  * can share a millisecond or commit late; event-ID deduplication absorbs the repeats.
@@ -36,6 +46,8 @@ export const CATCHUP_OVERLAP_MS = 60_000;
 export const MATTERMOST_SINCE_LIMIT = 1000;
 /** Page size for the newest-first walk that replaces a capped `since` response. */
 export const CATCHUP_PAGE_SIZE = 200;
+/** The longest a message that interrupts waits for the catch-up, which may bring an older one. */
+const CATCHUP_HOLD_MS = 60_000;
 /** Authors resolved to usernames per request. */
 const USER_LOOKUP_SIZE = 200;
 
@@ -48,6 +60,10 @@ export class MattermostListener {
   private readonly usernames = new Map<string, string>();
   private catchupWanted = false;
   private catchupRunning = false;
+  // Since when posts may be missing that are older than the ones that arrive live; null when a catch-up has
+  // read them all.
+  private behindSince: number | null = performance.now();
+  private hurry = new AbortController();
   private signal: AbortSignal | undefined;
   // Live events are stored one after another, in the order they came (a reply's thread lookup must not let
   // a later post overtake it).
@@ -70,10 +86,25 @@ export class MattermostListener {
     await this.ws.run(opts.signal);
   }
 
+  /**
+   * How long (in ms) the messages that interrupt are to wait for one that was posted before them and is not
+   * stored yet: until the catch-up after a connection is through, which then does not wait for its turn.
+   */
+  settle(): number {
+    if (this.behindSince === null) return 0;
+    this.hurry.abort();
+    return Math.min(250, Math.max(0, this.behindSince + CATCHUP_HOLD_MS - performance.now()));
+  }
+
   /** A live event: completed from what the catch-ups learned, and stored; one that cannot be stored is
    * recovered by a catch-up. */
   private async ingestLive(ev: MattermostWsEvent): Promise<void> {
     try {
+      // An edit or a reaction of the worker's own names its author by ID only, and must not come back to it;
+      // the first catch-up, which learns the ID, may not have run yet.
+      if (this.selfId === null) await this.learnSelf();
+      this.learn(ev);
+      if (ev.event === "posted") await this.resolveUsernames([authorOf(ev) ?? ""]);
       if (!await this.ingestEvent(this.completed(ev))) void this.scheduleCatchup();
     } catch (e) {
       this.opts.onError?.(e);
@@ -81,14 +112,36 @@ export class MattermostListener {
     }
   }
 
-  /** Live edits, deletions and reactions carry no sender name or channel type: added where known. */
+  /** This account's ID, asked once; a server that does not answer leaves it to the next catch-up. */
+  private async learnSelf(): Promise<void> {
+    try {
+      const r = await fetch(`${this.opts.baseUrl.replace(/\/$/, "")}/api/v4/users/me`,
+        { headers: { Authorization: `Bearer ${this.opts.token}` }, signal: AbortSignal.timeout(10_000) });
+      if (!r.ok) return;
+      const id = ((await r.json()) as { id?: unknown }).id;
+      if (typeof id === "string" && id) this.selfId ??= id;
+    } catch { /* asked again with the next event, or learned by the catch-up */ }
+  }
+
+  /** A live post names its channel: kept for the edits and reactions that do not. */
+  private learn(ev: MattermostWsEvent): void {
+    if (ev.event !== "posted") return;
+    const data = ev.data ?? {};
+    const channelId = channelOf(ev);
+    if (channelId && typeof data.channel_type === "string" && !this.channels.has(channelId)) {
+      this.channels.set(channelId, { name: String(data.channel_name ?? ""),
+        display_name: String(data.channel_display_name ?? ""), type: data.channel_type });
+    }
+  }
+
+  /** Live edits, deletions and reactions carry no sender name or channel type: added where known. The sender of a
+   *  live post is named by its ID as well: the server can say "System" for the first post in a new channel, and
+   *  a kickoff would then not be taken for one. */
   private completed(ev: MattermostWsEvent): MattermostWsEvent {
     const data = { ...(ev.data ?? {}) } as MattermostWsEvent["data"];
     const actor = authorOf(ev);
-    if (!data.sender_name && actor) {
-      const username = this.usernames.get(actor);
-      if (username) data.sender_name = `@${username}`;
-    }
+    const username = actor && this.usernames.get(actor);
+    if (username) data.sender_name = `@${username}`;
     const channelId = channelOf(ev);
     const channel = channelId ? this.channels.get(channelId) : undefined;
     if (channel && !data.channel_type) {
@@ -105,11 +158,14 @@ export class MattermostListener {
    */
   private async scheduleCatchup(): Promise<void> {
     this.catchupWanted = true;
+    this.behindSince ??= performance.now();
     if (this.catchupRunning) return;
     this.catchupRunning = true;
+    this.hurry = new AbortController();
     try {
       // Stagger REST catch-up when many workers reconnect to the same server.
-      await sleep(Math.random() * 30_000, this.signal);
+      await sleep(Math.random() * (this.opts.catchupStaggerMs ?? DEFAULT_CATCHUP_STAGGER_MS),
+        AbortSignal.any([this.hurry.signal, ...(this.signal ? [this.signal] : [])]));
       let failures = 0;
       while (this.catchupWanted && !this.signal?.aborted) {
         // A connection made during this poll asks for one more: the poll may already
@@ -129,6 +185,7 @@ export class MattermostListener {
         failures += 1;
         await sleep(readRetryMs(failures), this.signal);
       }
+      if (!this.catchupWanted) this.behindSince = null;
     } finally {
       this.catchupRunning = false;
     }
@@ -221,7 +278,7 @@ export class MattermostListener {
       .filter(({ post }) => !(this.selfId && post.user_id === this.selfId))
       .sort((a, b) => Number(a.post.create_at ?? 0) - Number(b.post.create_at ?? 0) || a.changedAt - b.changedAt
         || String(a.post.id).localeCompare(String(b.post.id)));
-    await this.resolveUsernames(posts.map(({ post }) => String(post.user_id ?? "")), base, headers);
+    await this.resolveUsernames(posts.map(({ post }) => String(post.user_id ?? "")));
     for (const { post, channel } of posts) {
       const author = String(post.user_id ?? "?");
       const username = this.usernames.get(author);
@@ -252,13 +309,13 @@ export class MattermostListener {
     return true;
   }
 
-  /** Learn the usernames of post authors not seen before. */
-  private async resolveUsernames(ids: string[], base: string, headers: Record<string, string>): Promise<void> {
+  /** Learn the usernames of authors not seen before. */
+  private async resolveUsernames(ids: string[]): Promise<void> {
     const unknown = [...new Set(ids)].filter((id) => id && !this.usernames.has(id));
     for (let start = 0; start < unknown.length; start += USER_LOOKUP_SIZE) {
-      const r = await fetch(`${base}/api/v4/users/ids`, {
+      const r = await fetch(`${this.opts.baseUrl.replace(/\/$/, "")}/api/v4/users/ids`, {
         method: "POST",
-        headers: { ...headers, "Content-Type": "application/json" },
+        headers: { Authorization: `Bearer ${this.opts.token}`, "Content-Type": "application/json" },
         body: JSON.stringify(unknown.slice(start, start + USER_LOOKUP_SIZE)),
         signal: AbortSignal.timeout(15_000),
       });
@@ -309,14 +366,23 @@ export class MattermostListener {
     const eventTime = mattermostEventTime(ev);
     if (eventTime && eventTime < (this.opts.historySinceMs ?? 0)) return true;
     const observed = Date.now();
-    let uem = markUrgentFromHuman(mattermostEventToUEM(ev, this.opts.agent, observed), ev, this.opts.human,
+    const fromUser = userMessage(ev, this.opts.kickoffSender, this.opts.agent, observed);
+    const plain = fromUser ?? markUrgentFromHuman(mattermostEventToUEM(ev, this.opts.agent, observed), ev, this.opts.human,
       this.opts.username);
-    if (this.opts.eventContext === "inline") {
+    let uem = plain;
+    if (this.opts.peersInterrupt && !fromUser) uem = peerMessage(uem, ev, this.opts.kickoffSender, this.opts.username ?? this.opts.agent);
+    if (!fromUser && (this.opts.eventContext === "inline" || (uem.interrupts && uem.kind !== "dm"))) {
       uem = withThreadContext(uem, ev, await this.threadRoot(ev));
     }
     try {
-      const id = await this.opts.state.ingest(uem, observed);
+      let id = await this.opts.state.ingest(uem, observed);
+      if (id === null && plain.event_id !== uem.event_id) {
+        // It was here before, and the catch-up reads it as it was edited since: that waits as any edit does.
+        uem = plain;
+        id = await this.opts.state.ingest(uem, observed);
+      }
       if (id !== null) this.opts.onIngest?.(1);
+      if (id !== null && uem.interrupts) this.opts.onMessage?.();
       return true;
     } catch (e) {
       this.opts.onError?.(e);

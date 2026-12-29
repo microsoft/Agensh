@@ -29,6 +29,8 @@
     "search_messages"
   ],
   "board": [
+    "board_delete",
+    "board_edit",
     "board_grep",
     "board_read",
     "board_unfold",

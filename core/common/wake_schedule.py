@@ -7,14 +7,13 @@ start of minute 1, and an end left out is open. The default, 30 seconds apart in
 after it, is written
 
     {30: [None, 60], 3: [61, None]}       in a skill config's setup(wake_schedule=...)
-    {"30": [null, 60], "3": [61, null]}   in a JSON run configuration
-    30:-60,3:61-                          in a profile (AGENSH_WAKE_SCHEDULE) or on the command line
+    {"30": [null, 60], "3": [61, null]}   as JSON
+    30:-60,3:61-                          on the command line (agensh start --wake-schedule)
 
 The ranges must cover every minute from 1 on, each once. A worker whose wake begins in minute m of the ramp
-is followed after the stagger of minute m; a stagger of 0 wakes the next worker at once. ProgramBench's runner
-reads it from its profile and waits the planned staggers (`staggers`) between the wakes it starts; DeepSWE's
-reads it from the run configuration and takes the minute on the ramp's clock, since each of its wakes waits
-for the worker to be up. Standard library only.
+is followed after the stagger of minute m; a stagger of 0 wakes the next worker at once. The launcher
+(agensh/supervisor.py) takes the minute on the ramp's clock, since each of its wakes waits for the worker's
+bridge to be up. Standard library only.
 
     wake_schedule.py check [SCHEDULE]              the schedule as a profile writes it
     wake_schedule.py describe [SCHEDULE]           the schedule in words
@@ -117,14 +116,6 @@ def text(schedule) -> str:
     """The schedule as a profile writes it: 30:-60,3:61-."""
     return ','.join(f'{stagger}:{"" if first == 1 else first}-{"" if last is None else last}'
                     for stagger, first, last in schedule)
-
-
-def as_json(schedule) -> dict[str, list]:
-    """The schedule as a JSON run configuration writes it (one range per stagger, or a list of them)."""
-    out: dict[str, list] = {}
-    for stagger, first, last in schedule:
-        out.setdefault(str(stagger), []).append([None if first == 1 else first, last])
-    return {stagger: spans[0] if len(spans) == 1 else spans for stagger, spans in out.items()}
 
 
 def describe(schedule) -> str:

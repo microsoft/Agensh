@@ -1,8 +1,0 @@
-DeepSWE task: ${TASK}
-Repository: ${REPOSITORY}
-Base commit: ${BASE_COMMIT}
-Workspace: /app
-
-${INSTRUCTION}
-
-Wall-clock budget: ${BUDGET}.

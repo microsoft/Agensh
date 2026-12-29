@@ -2,7 +2,7 @@
 
 There is no reference program: the task description below is the
 specification, and the workers' implementation is not available to you. Read
-the repository at `/app`, at the base commit, its tests and docs, guided by
+the repository at `${REPOSITORY}`, at the base commit, its tests and docs, guided by
 the task. Every case must check behavior the task requires, or
 existing behavior the task must keep.
 

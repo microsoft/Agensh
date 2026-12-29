@@ -1,6 +1,6 @@
 /**
- * Obtain and cache browser-session cookies for Gitea's /user/events SSE feed.
- * The notifications REST API uses a separate token; it cannot authenticate SSE.
+ * Obtain and cache browser-session cookies for Gitea's event feed.
+ * The notifications REST API uses a separate token; it cannot authenticate the feed.
  */
 interface GiteaCredentials {
   headers: Record<string, string>;
@@ -25,6 +25,9 @@ class AuthLockedError extends Error {
   }
 }
 
+// Gitea's session cookie (its default name), and the cookie that carried its CSRF token up to Gitea 1.25;
+// 1.26 has none (it checks where a request comes from instead), and the form is then sent without the token.
+const LOGIN_TIMEOUT_MS = 30_000;
 const SESSION_COOKIE = "i_like_gitea";
 const CSRF_COOKIE = "_csrf";
 const DEFAULT_TTL_MS = 6 * 60 * 60 * 1000;
@@ -84,6 +87,7 @@ export class GiteaFormAuth {
     const r1 = await fetch(`${base}/user/login`, {
       method: "GET",
       headers: { ...baseHeaders, Accept: "text/html" },
+      signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS),
     });
     if (!r1.ok) {
       const body = await r1.text().catch(() => "");
@@ -94,26 +98,25 @@ export class GiteaFormAuth {
     const c1 = parseSetCookies(r1.headers);
     const sess1 = c1[SESSION_COOKIE];
     const csrf = c1[CSRF_COOKIE];
-    if (!sess1 || !csrf) {
-      throw new Error(
-        `gitea login GET missing cookies (i_like_gitea=${!!sess1} _csrf=${!!csrf})`,
-      );
+    if (!sess1) {
+      throw new Error(`gitea login GET set no session cookie (${SESSION_COOKIE})`);
     }
 
     const form = new URLSearchParams();
-    // Submit the CSRF cookie with the form and retain the post-login session cookie.
+    // Submit the CSRF token with the form where Gitea gave one, and retain the post-login session cookie.
     form.set("user_name", this.opts.username);
     form.set("password", this.opts.password);
-    form.set("_csrf", csrf);
+    if (csrf) form.set("_csrf", csrf);
     const r2 = await fetch(`${base}/user/login`, {
       method: "POST",
       redirect: "manual",
       headers: {
         ...baseHeaders,
         "Content-Type": "application/x-www-form-urlencoded",
-        Cookie: `${SESSION_COOKIE}=${sess1}; ${CSRF_COOKIE}=${csrf}`,
+        Cookie: csrf ? `${SESSION_COOKIE}=${sess1}; ${CSRF_COOKIE}=${csrf}` : `${SESSION_COOKIE}=${sess1}`,
       },
       body: form.toString(),
+      signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS),
     });
     if (r2.status !== 303) {
       const body = await r2.text().catch(() => "");

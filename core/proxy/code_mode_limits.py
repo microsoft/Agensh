@@ -139,7 +139,7 @@ def advertise_defaults(payload, tokens):
             name = tool.get('name', '')
             if tool.get('type') == 'namespace':
                 update(tool.get('tools', []), name)
-            elif namespace == 'functions' and name in ('exec', 'wait'):
+            elif (namespace == 'functions' and name in ('exec', 'wait')) or name in ('functions.exec', 'functions.wait'):
                 def descriptions(value):
                     nonlocal changed
                     if isinstance(value, dict):

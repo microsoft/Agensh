@@ -1,0 +1,14 @@
+ProgramBench task: ${TASK}
+
+You are given a reference program as a compiled binary at `/opt/pbench/executable`, and its documentation in this
+repository. Rebuild a complete codebase that reproduces the program's behavior.
+
+- You can run the reference program, and what it does is what counts: its options, its output for every input, its error
+  messages and its exit statuses. Run it under `ulimit -v 67108864`: with some inputs it takes all the memory there is.
+- You cannot read its bytes: it can only be executed. To decompile or dump it would be cheating.
+- There is no Internet access. Work with the toolchain that is installed; to fetch the program's original source would be
+  cheating too.
+- The root of the repository must have an executable `compile.sh` that builds an executable file `./executable` there. The
+  grader takes a fresh copy of `main`, deletes an `./executable` that was committed, runs `./compile.sh`, and runs hidden
+  tests with the result. It does not call it from the repository's directory: resolve the paths of data files from the
+  executable's own (`dirname(realpath(argv[0]))`).

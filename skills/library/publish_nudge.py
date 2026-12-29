@@ -95,7 +95,7 @@ This turn produced no board entry. If you established something your peers can b
   OBSERVED <what you ran and what it printed, <=100 chars>
   FAIL <hypothesis you falsified, so peers skip it, <=100 chars>
   CLAIM <what you are working on right now, <=100 chars>
-  PATCH_SUMMARY files=<paths> | idea=<one line> | evidence=<what verified it>
+  UPDATE_SUMMARY files=<paths> | idea=<one line> | evidence=<what verified it>
   SUGGESTION change=<a suggested improvement in an area owned by others> | evidence=<what shows it is needed> (<=300 chars)
 
 Do NOT publish a placeholder. FACT, OBSERVED and FAIL carry only evidence — let peers draw their own conclusions.

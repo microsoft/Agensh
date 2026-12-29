@@ -10,19 +10,14 @@
 .claude/
 .claude-team-data*/
 
-# Generated results, rendered Compose stacks (out/compose/) and logs.
+# Generated results (a benchmark run's output is out/<benchmark>/<run>) and logs; DeepSWE's downloaded
+# tasks and runs (agensh/README.md, 4.1).
 /out/
+.deepswe/
 /logs/
 /artifacts/
 /.artifacts/
 *.log
-# The prompt reference core/tools/export_prompts.py writes; the repository does not keep it.
-/docs/prompts.md
-# Stacks that earlier revisions rendered next to their Compose sources.
-/core/docker/_gen_prod.*.yml
-/core/docker/_gen-prod.*.yml
-/docker/_gen_prod.*.yml
-/docker/_gen-prod.*.yml
 *.bak
 *.bak.*
 
@@ -43,11 +38,15 @@ core/mini-router/dist/
 *.swp
 *.swo
 
-# A ProgramBench checkout inside this one (REPRODUCE.md, 3.1) is not part of it.
+# A ProgramBench checkout inside this one (agensh/README.md, 3.1) is not part of it.
 /ProgramBench/
 /programbench/
 
-# DeepSWE run directories and local run configurations (model env files match .env.* above).
-.deepswe/
+# What earlier releases left in a clone that is updated: stacks they rendered, with credentials in them, and local run
+# configurations.
+/core/docker/_gen_prod.*.yml
+/core/docker/_gen-prod.*.yml
+/docker/_gen_prod.*.yml
+/docker/_gen-prod.*.yml
 tasks/*/configs/*.local.json
 tasks/*/configs/*.local.yaml

@@ -1,4 +1,4 @@
-/** Durable completion evidence between the ACP turn result and MySQL acknowledgement. */
+/** Durable completion evidence between the ACP turn result and its acknowledgement in the database. */
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -27,7 +27,12 @@ export class DeliveryReceipts {
     // call. Seal the visible namespace on every use, not only when mkdir creates.
     let path = this.directory;
     while (true) {
-      await this.syncDirectory(path);
+      try {
+        await this.syncDirectory(path);
+      } catch (error) {
+        // One above that this user may enter and not list (a /home of mode 0711) is not theirs to seal.
+        if (path === this.directory || !["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      }
       const parent = dirname(path);
       if (parent === path) return;
       path = parent;

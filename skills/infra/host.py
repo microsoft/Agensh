@@ -1,4 +1,5 @@
-"""Host interface, environment specifications and artifacts (skills/infra/testing.py has an in-memory host)."""
+"""Host interface, environment specifications and artifacts (skills/infra/native_host.py is the host of a
+team on this system)."""
 
 from __future__ import annotations
 
@@ -7,9 +8,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 
-INPUT = '/skills/in'
-OUTPUT = '/skills/out'
-AGENT_UID = 10000
+# An agent's directories inside its environment: what a skill gives it to read, and what it leaves behind.
+INPUT = 'in'
+OUTPUT = 'out'
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -18,7 +19,7 @@ class SkillError(Exception):
 
 
 class HostFailure(SkillError):
-    """A failure from the host infrastructure (Docker, relay, container startup)."""
+    """A failure of what the skills run on (a service that does not answer, an agent that does not start)."""
 
 
 class Cancelled(BaseException):
@@ -43,7 +44,7 @@ def parse_selection(raw: Any) -> list[str] | None:
 
 @dataclass
 class Artifact:
-    """A directory of files stored by the host (e.g. a test suite, build, or log bundle)."""
+    """A directory of files stored by the host (e.g. a report, a build, or a log bundle)."""
 
     path: Path
     label: str = 'artifact'
@@ -83,49 +84,49 @@ class AgentResult:
 
 @dataclass
 class EnvSpec:
-    """Specification for opening a container environment."""
+    """What a skill opens an environment with. An environment is a directory of its own on this system, where
+    the skill's commands run; with `agent`, a session of the run's harness can work there."""
 
     name: str
-    image: str | None = None
     agent: bool = False
-    network: str = 'none'
-    workdir: str = '/workspace'
-    user: str = f'{AGENT_UID}:{AGENT_UID}'
-    cpus: float | None = 4
-    memory: str | None = '8g'
-    pids: int | None = 4096
     environment: dict[str, str] = field(default_factory=dict)
-    mounts: list[tuple[str, str, str]] = field(default_factory=list)
-    entrypoint: list[str] | None = None
     setup: Callable[[Any], None] | None = None
     meta: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class RunConfig:
-    """Runtime settings for one team run (usually serialized as <data>/skills/run.json). A task's runner
-    names the task, its organization, board and channel; `cgroup_parent` is the stack's slice (core/)."""
+    """Runtime settings for one team run (the launcher writes them as <data>/skills/run.json): the task, its
+    Gitea organization and repository, its board and channel, its workers and where its services answer."""
 
     task: str = 'task'
-    project: str = 'agensh-test'
     data: Path = field(default_factory=lambda: Path('.'))
     directory: Path = field(default_factory=lambda: Path('.'))
     start_ms: int = 0
-    seconds: float = 3600.0
+    # The run's time limit; None for a run that lasts until its workers have finished.
+    seconds: float | None = None
     org: str = 'team'
     repository: str = 'main'
+    # The commit the task started from in it; None for a task that started from no repository.
+    base: str | None = None
     board: str = 'team-top'
     channel: str | None = None
     workers: list[str] = field(default_factory=list)
-    docker: list[str] = field(default_factory=lambda: ['docker'])
+    # The harness the workers run (claude, codex, copilot or pi): a skill's own agents run it too.
+    harness: str | None = None
+    # Where each worker's bridge keeps its records (<acp>/<worker>/), and the file that says where the run's
+    # services answer and with which credentials (the launcher writes it, for this user only).
+    acp: Path | None = None
+    services: Path | None = None
+    # The checkout every worker's own began as a copy of (`agensh start --workspace-from`), when the run has one.
+    workspace_from: Path | None = None
     prompts: list[str] = field(default_factory=list)
     config_file: str | None = None
+    # The task's id where its pack has settings for that task alone (config.for_task).
+    task_id: str | None = None
     params: dict[str, Any] = field(default_factory=dict)
     enabled: list[str] | None = None
     disabled: list[str] = field(default_factory=list)
-    options: dict[str, Any] = field(default_factory=dict)
-    agent: dict[str, Any] = field(default_factory=dict)
-    cgroup_parent: str | None = None
     agent_slots: int = 8
     poll: float = 0.5
     watch: float = 5.0
@@ -136,9 +137,6 @@ class RunConfig:
             raise SkillError('run configuration must be a JSON object')
         data_path = Path(data.get('data', '.'))
         directory = Path(data.get('directory') or (data_path / 'skills'))
-        docker = data.get('docker', ['docker'])
-        if isinstance(docker, str):
-            docker = docker.split()
         prompts = data.get('prompts') or []
         if isinstance(prompts, str):
             prompts = [prompts]
@@ -151,67 +149,43 @@ class RunConfig:
         params = data.get('params') or {}
         if not isinstance(params, dict):
             raise SkillError('run configuration params must be an object')
+        seconds = data.get('seconds')
         return cls(
             task=str(data.get('task', 'task')),
-            project=str(data.get('project', 'agensh')),
             data=data_path,
             directory=directory,
             start_ms=int(data.get('start_ms', 0)),
-            seconds=float(data.get('seconds', 3600.0)),
+            seconds=None if seconds is None else float(seconds),
             org=str(data.get('org', 'team')),
             repository=str(data.get('repository', 'main')),
+            base=data.get('base') or None,
             board=str(data.get('board', 'team-top')),
             channel=data.get('channel') or None,
             workers=list(data.get('workers') or []),
-            docker=list(docker),
+            harness=data.get('harness') or None,
+            acp=Path(data['acp']) if data.get('acp') else None,
+            services=Path(data['services']) if data.get('services') else None,
+            workspace_from=Path(data['workspace_from']) if data.get('workspace_from') else None,
             prompts=list(prompts),
             config_file=data.get('config_file') or None,
+            task_id=data.get('task_id') or None,
             params=dict(params),
             enabled=list(enabled) if enabled is not None else None,
             disabled=list(disabled),
-            options=dict(data.get('options') or {}),
-            agent=dict(data.get('agent') or {}),
-            cgroup_parent=data.get('cgroup_parent') or None,
             agent_slots=int(data.get('agent_slots', 8)),
             poll=float(data.get('poll', 0.5)),
             watch=float(data.get('watch', 5.0)),
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        return dict(
-            task=self.task,
-            project=self.project,
-            data=str(self.data),
-            directory=str(self.directory),
-            start_ms=self.start_ms,
-            seconds=self.seconds,
-            org=self.org,
-            repository=self.repository,
-            board=self.board,
-            channel=self.channel,
-            workers=list(self.workers),
-            docker=list(self.docker),
-            prompts=list(self.prompts),
-            config_file=self.config_file,
-            params=dict(self.params),
-            enabled=list(self.enabled) if self.enabled is not None else None,
-            disabled=list(self.disabled),
-            options=dict(self.options),
-            agent=dict(self.agent),
-            cgroup_parent=self.cgroup_parent,
-            agent_slots=self.agent_slots,
-            poll=self.poll,
-            watch=self.watch,
-        )
-
 
 class Env:
-    """Abstract container environment."""
+    """An environment a skill opened: a directory of its own. Paths are relative to it."""
 
     name: str
+    root: Path
     closed: bool = False
 
-    def run(self, command: str, timeout: float = 600, user: str = 'agent', input: str | None = None) -> dict[str, Any]:
+    def run(self, command: str, timeout: float = 600, input: str | None = None) -> dict[str, Any]:
         raise NotImplementedError
 
     def put(self, source: Artifact | str | bytes, path: str) -> None:
@@ -223,7 +197,7 @@ class Env:
     def read(self, path: str, limit: int = 1_000_000) -> str:
         raise NotImplementedError
 
-    def pipe(self, data: bytes, script: str, *args: str) -> None:
+    def checkout(self, commit: str, path: str = 'repository') -> Path:
         raise NotImplementedError
 
     def close(self) -> None:
@@ -237,9 +211,11 @@ class Env:
 
 
 class Conversation:
-    """Abstract running agent conversation."""
+    """A running agent conversation. `paths` are the agent's directories: `out`, and one for each input."""
 
-    def ask(self, prompt: str, timeout: float) -> Reply:
+    paths: dict[str, str]
+
+    def ask(self, prompt: str, timeout: float | Callable[[], float]) -> Reply:
         raise NotImplementedError
 
     def collect(self) -> Artifact | None:
@@ -253,7 +229,6 @@ class Host:
     """Interface between the skills runtime and the team infrastructure."""
 
     watched: set[str]
-    seconds: float
     board_id: str
 
     def now(self) -> float:
@@ -275,6 +250,9 @@ class Host:
         return False
 
     def post_chat(self, text: str) -> bool:
+        raise NotImplementedError
+
+    def tell(self, text: str) -> None:
         raise NotImplementedError
 
     def post_board(
@@ -307,14 +285,18 @@ class Host:
     def interrupt(self, agent: str) -> bool:
         return False
 
-    def reopen_workers(self) -> list[str]:
-        return []
-
     def terminate_worker(self, agent: str, account: str, note: str) -> bool:
         """End the session of the worker in slot `agent` now, recording `note` as its RETIRE on the board, and
         retire its account `account` without a replacement: the slot stays closed, and nothing reopens it.
         False when the slot no longer has that account."""
         raise NotImplementedError
+
+    def reopen_workers(self) -> list[str]:
+        """Bring back the workers that left with nothing to do: as many new ones, whose names are returned."""
+        raise NotImplementedError
+
+    def answer_finished(self, number: int, hook: str, more: bool) -> None:
+        """A hook of `team.finished` has run: whether it gave the team more to do."""
 
     def head(self) -> str:
         return '0' * 40
@@ -328,10 +310,10 @@ class Host:
     def usage(self) -> dict[str, Any] | None:
         return None
 
-    def read_board_entries(self, *, after: int = 0, limit: int | None = None) -> list[dict[str, Any]]:
+    def read_board_entries(self, *, after: int | None = None, limit: int | None = None) -> list[dict[str, Any]]:
         return []
 
-    def request_stop(self, mode: str = 'finalize', reason: str = '') -> dict[str, Any]:
+    def request_stop(self, mode: str = 'finalize', reason: str = '', finished: bool = False) -> dict[str, Any]:
         raise NotImplementedError
 
     def new_artifact(self, label: str = 'artifact') -> Artifact:

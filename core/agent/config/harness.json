@@ -1,10 +1,9 @@
 {
-  "harness": "copilot",
-  "version": "latest",
-  "model": "gpt-5.6-sol",
-  "reasoning_effort": "high",
-  "prompt_tokens": 272000,
+  "harness": null,
+  "model": null,
+  "reasoning_effort": null,
+  "prompt_tokens": null,
   "output_tokens": null,
-  "tool_output_bytes": 1048576,
-  "compact_fraction": 0.8
+  "tool_output_bytes": null,
+  "compact_fraction": null
 }

@@ -21,8 +21,10 @@ def is_model_path(path):
     return path.split('?', 1)[0].rstrip('/').endswith(MODEL_PATH_SUFFIXES)
 
 
-def agent_identity(headers):
-    """Workers send `local-proxy-<agent>` as their proxy key; it labels, not authenticates."""
+def proxy_keys(headers):
+    """The proxy keys a request carries, as (agent, secret): a worker sends `local-proxy-<agent>`, or, where
+    the proxy takes calls of its run alone, `local-proxy-<agent>.<the run's key>` (an agent's name has no
+    dot in it)."""
     candidates = [headers.get('x-api-key', '') or '', headers.get('api-key', '') or '']
     authorization = headers.get('authorization', '') or ''
     if authorization.lower().startswith('bearer '):
@@ -30,9 +32,21 @@ def agent_identity(headers):
     for key in candidates:
         key = key.strip()
         if key.startswith(IDENTITY_PREFIX) and len(key) > len(IDENTITY_PREFIX):
-            name = key[len(IDENTITY_PREFIX):]
+            name, _, secret = key[len(IDENTITY_PREFIX):].partition('.')
+            yield name, secret
+
+
+def agent_identity(headers):
+    """The agent a request is counted for: the name in its proxy key, which labels, not authenticates."""
+    for name, _ in proxy_keys(headers):
+        if name:
             return 'unlabelled' if name in ('no-auth', FINAL_LABEL) else name
     return 'unlabelled'
+
+
+def run_secret(headers):
+    """The run's key a request carries with its proxy key ('' when it carries none)."""
+    return next((secret for _, secret in proxy_keys(headers) if secret), '')
 
 
 def _number(value):
@@ -54,13 +68,13 @@ def _from_usage(usage, api):
     elif api == 'chat':
         record = {'input_tokens': _number(usage.get('prompt_tokens')),
                   'cached_input_tokens': _number((usage.get('prompt_tokens_details') or {}).get('cached_tokens')),
-                  'cache_creation_input_tokens': 0,
+                  'cache_creation_input_tokens': _number((usage.get('prompt_tokens_details') or {}).get('cache_write_tokens')),
                   'output_tokens': _number(usage.get('completion_tokens')),
                   'reasoning_tokens': _number((usage.get('completion_tokens_details') or {}).get('reasoning_tokens'))}
     else:
         record = {'input_tokens': _number(usage.get('input_tokens')),
                   'cached_input_tokens': _number((usage.get('input_tokens_details') or {}).get('cached_tokens')),
-                  'cache_creation_input_tokens': 0,
+                  'cache_creation_input_tokens': _number((usage.get('input_tokens_details') or {}).get('cache_write_tokens')),
                   'output_tokens': _number(usage.get('output_tokens')),
                   'reasoning_tokens': _number((usage.get('output_tokens_details') or {}).get('reasoning_tokens'))}
     return record
@@ -110,19 +124,21 @@ def parse_usage(path, content_type, body, content_encoding=''):
         return None
     if 'event-stream' in content_type.lower() or text.lstrip().startswith(('event:', 'data:')):
         usage = None
+        counted: dict = {}
         for event in _sse_events(text):
             if not isinstance(event, dict):
                 continue
             if api == 'messages':
+                # The start's counts and the deltas' (cumulative output and, on some gateways, input) are one
+                # usage object: read together, so that an input count a delta repeats does not stand without
+                # the cached tokens the start named beside it. A zero does not undo what the start reported.
                 if event.get('type') == 'message_start':
-                    usage = _from_usage((event.get('message') or {}).get('usage'), api)
+                    counted = dict((event.get('message') or {}).get('usage') or {})
+                    usage = _from_usage(counted, api)
                 elif event.get('type') == 'message_delta' and isinstance(event.get('usage'), dict):
-                    # Deltas carry cumulative output and, on some gateways, input counts.
-                    delta = _from_usage(event['usage'], api)
-                    usage = usage or {field: 0 for field in USAGE_FIELDS}
-                    for field in USAGE_FIELDS:
-                        if delta[field]:
-                            usage[field] = delta[field]
+                    counted.update({key: value for key, value in event['usage'].items()
+                                    if value is not None and (value != 0 or key not in counted)})
+                    usage = _from_usage(counted, api)
             elif api == 'chat':
                 if isinstance(event.get('usage'), dict):
                     usage = _from_usage(event['usage'], api)
@@ -170,9 +186,11 @@ class UsageLedger:
             agent['without_usage'] += 1
         agent['last_request_at'] = record.get('ts')
 
-    def record(self, agent, path, status, model, usage):
+    def record(self, agent, path, status, model, usage, seconds=None):
         entry = {'ts': round(time.time(), 3), 'agent': agent, 'path': path.split('?', 1)[0],
                  'status': status, 'model': model, 'usage': usage}
+        if seconds is not None:
+            entry['seconds'] = round(seconds, 3)        # how long the call took, to `ts`
         with self.lock:
             self._add(entry)
             if self.path:

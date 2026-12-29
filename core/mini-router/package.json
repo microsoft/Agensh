@@ -4,20 +4,19 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20.10"
+    "node": ">=22.13"
   },
-  "description": "Per-worker sidecar router: queues Gitea and Mattermost events in MySQL and delivers them to the worker's harness as ACP prompts over a Unix socket.",
+  "description": "Per-worker router: queues Gitea and Mattermost events in the task's SQLite database and delivers them to the worker's harness as ACP prompts over a Unix socket.",
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.20.0",
-    "mysql2": "^3.23.1",
     "ws": "^8.23.0"
   },
   "devDependencies": {
-    "@types/node": "^20.19.39",
+    "@types/node": "^22.19.0",
     "typescript": "^5.9.3",
     "@types/ws": "^8.18.1"
   }
