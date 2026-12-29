@@ -11,7 +11,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from agensh.skill.glossary_brief import glossary_brief, load_glossary, render_glossary
+from agensh.skill.glossary_brief import ROLE_VARIABLES, glossary_brief, load_glossary, render_glossary
 from skills.infra.host import SkillError
 
 
@@ -193,8 +193,16 @@ class RoleVariables(GlossaryFile):
         self.refused('[[term]]\nname = "Board"\ndefinition = "Call ${MCP_BOARD}board_write."\n',
                      "'Board' definition", '${MCP_BOARD}')
 
-    def test_unbraced_variable_in_a_definition(self) -> None:
-        self.refused('[[term]]\nname = "Worker"\ndefinition = "The agent named $AGENT_NAME."\n', '$AGENT_NAME')
+    def test_every_variable_is_refused_in_its_braced_form_only(self) -> None:
+        for name in ROLE_VARIABLES:
+            with self.subTest(name=name):
+                entry = '[[term]]\nname = "Value"\ndefinition = "It is %s."\n'
+                self.refused(entry % f'${{{name}}}', "'Value' definition", f'${{{name}}}')
+                self.assertEqual(self.load(entry % f'${name}')[0].definition, f'It is ${name}.')
+
+    def test_unbraced_variable_in_a_definition_is_kept(self) -> None:
+        terms = self.load('[[term]]\nname = "Worker"\ndefinition = "The agent named $AGENT_NAME."\n')
+        self.assertEqual(terms[0].definition, 'The agent named $AGENT_NAME.')
 
     def test_variable_filled_in_at_session_start(self) -> None:
         self.refused('[[term]]\nname = "Team"\ndefinition = "The team ${MM_TEAM_ID}."\n', '${MM_TEAM_ID}')
@@ -205,12 +213,12 @@ class RoleVariables(GlossaryFile):
 
     def test_variable_in_a_name_or_a_replaced_word(self) -> None:
         self.refused('[[term]]\nname = "${GITEA_ORG}"\ndefinition = "The organization."\n', 'entry 1 name')
-        self.refused(ONE_TERM + 'replaces = ["$TEAM_WORKERS"]\n', "'Returned units' replaces")
+        self.refused(ONE_TERM + 'replaces = ["${TEAM_WORKERS}"]\n', "'Returned units' replaces")
 
     def test_other_dollar_text_is_kept(self) -> None:
         terms = self.load('[[term]]\nname = "Fee"\n'
-                          'definition = "Costs $5, read from ${OTHER} or $MCP_BOARDS."\n')
-        self.assertEqual(terms[0].definition, 'Costs $5, read from ${OTHER} or $MCP_BOARDS.')
+                          'definition = "Costs $5, read from ${OTHER} or ${MCP_BOARDS}."\n')
+        self.assertEqual(terms[0].definition, 'Costs $5, read from ${OTHER} or ${MCP_BOARDS}.')
 
 
 if __name__ == '__main__':

@@ -24,14 +24,16 @@ from skills.infra.host import ROOT, SkillError
 config.param('glossary', '', description='Path to a TOML glossary shared with every worker (empty = none)')
 
 ENTRY_KEYS = ('name', 'definition', 'replaces')
-# What a worker's start fills in wherever it stands in the role, the briefs included. core/agent/entrypoint.sh
-# runs envsubst over the first tuple, and envsubst also reads the unbraced form; core/agent/worker_session.py
-# replaces the second tuple's braced form only.
-ENVSUBST_VARIABLES = ('AGENT_NAME', 'TEAM_WORKERS', 'GITEA_ORG', 'TASK_CHANNEL_NAME', 'MCP_BOARD', 'MCP_GITEA',
-                      'MCP_MATTERMOST', 'BENCHMARK_BRIEF')
-SESSION_VARIABLES = ('MM_TEAM_ID', 'TASK_CHANNEL_ID')
-ROLE_VARIABLE_RE = re.compile(r'\$(?:\{(?:%s)\}|(?:%s)(?![A-Za-z0-9_]))' % (
-    '|'.join(ENVSUBST_VARIABLES + SESSION_VARIABLES), '|'.join(ENVSUBST_VARIABLES)))
+# What a worker's start fills in wherever it stands in the role, the briefs included, in the braced form only.
+# core/agent/worker_setup.py (render_role) puts in the worker's own values and the task's brief, and
+# core/agent/worker_session.py (configure_identity) what the last line names.
+ROLE_VARIABLES = (
+    'AGENT_NAME', 'AGENT_HARNESS', 'AGENT_DIR', 'GITEA_ORG', 'REPO', 'TASK_CHANNEL_NAME', 'GITEA_HOST',
+    'MATTERMOST_HOST', 'BOARD_SERVICE_URL', 'BOARD_IDS', 'BOARD_TOKEN', 'GITEA_INSECURE', 'TASK_FILE', 'WORKSPACE',
+    'ACP_SOCKET_DIR', 'MCP_OUTPUT_BYTES', 'AGENT_NODE', 'GITEA_MCP_BIN', 'MATTERMOST_MCP_BIN', 'MCP_BOARD',
+    'MCP_GITEA', 'MCP_MATTERMOST', 'BENCHMARK_BRIEF',
+    'MM_TEAM_ID', 'TASK_CHANNEL_ID', 'TEAM_WORKERS', 'LAST_WORKER')
+ROLE_VARIABLE_RE = re.compile(r'\$\{(?:%s)\}' % '|'.join(ROLE_VARIABLES))
 
 
 @dataclass(frozen=True)

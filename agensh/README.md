@@ -622,7 +622,7 @@ twice, a replaced word is an entry's name (its own included), or a word is repla
 are compared without case. They also refuse a file that cannot be read or has no `[[term]]` table, a key
 other than `term` and the three above, an empty or non-text name, definition or replaced word, a replaced
 word that holds a double quote, and a control character. Text holding a variable that a worker's start fills
-in (`${MCP_BOARD}` or `$AGENT_NAME`, say) is refused too: it would otherwise be rewritten in every worker's
+in (`${MCP_BOARD}` or `${AGENT_NAME}`, say) is refused too: it would otherwise be rewritten in every worker's
 copy.
 
 Its tests run with `python3 -m unittest agensh.skill.tests.test_glossary_brief`.
