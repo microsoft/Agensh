@@ -97,7 +97,7 @@ def register_tester(
     check(ctx, opened, commit, release) -> {'failing': bool | None, 'text': str}
         Run the release on `main` at `commit` and report it for the workers (None: the cases did not run). `release` holds `number`,
         `commit`, `path` (where the workers find it), `suite` and what `prepare` returned; `opened`
-        is what `open_main` yielded.
+        is what `open_main` yielded. A check may also return a short `summary` for the final board note.
     open_main(ctx, commit) -> context manager
         What a check of `main` keeps open, opened once for a release and the testers' build (for
         example a container with `main` built). Default: nothing.
@@ -134,7 +134,7 @@ def register_tester(
         tester_suite=None,              # Artifact: the testers' cases so far
         tester_suite_announced=False,   # whether tester_suite has been released
         tester_latest=None,             # the latest release: {number, commit, path, suite, ...}
-        tester_standing=None,           # the latest report on main: {at, commit, release, text, failing, told}
+        tester_standing=None,           # the latest report on main: {at, commit, release, text, failing, summary, told}
         tester_noted=None,              # the commit and the release of the last note on the board
         tester_revived=[],              # the commits of main whose failing cases gave a finished team more to do
     )
@@ -369,9 +369,11 @@ def register_tester(
         standing(ctx, commit, exact=True)
         report = ctx.state['tester_standing']
         if ctx.state.get('tester_noted') != [commit, report['release']]:
-            found = {None: 'the cases did not run to their end', False: 'no case fails'}.get(report['failing'], 'cases fail')
+            found = report.get('summary')
+            if not found:
+                found = {None: 'the cases did not run to their end', False: 'no case fails'}.get(report['failing'], 'cases fail')
             ctx.board(report['text'], kind='FAIL' if report['failing'] else 'FACT',
-                      headline=f'Test release {report["release"]} on the main the team left, {commit[:10]}: {found}')
+                      headline=f'Test release {report["release"]}, main at {commit[:10]}: {found}')
             ctx.state['tester_noted'] = [commit, report['release']]
         if final or not report['failing']:
             return False
@@ -485,7 +487,15 @@ def check_cases(ctx: SkillContext, _opened: Any, commit: str, release: dict[str,
     result = cases_review.review(release['suite'].path, cases, again, before, str(commit))
     review = ctx.files({'REVIEW.md': result['text']}, label='review')
     saved = ctx.publish(ctx.overlay(logs, review, label=name), name, namespace='tester')
-    return dict(failing=bool(result['failed']), text=f'{head}{result["text"]}\n\nThis review is saved at {saved}/REVIEW.md.')
+    summary = f'{result["passed"]} passed' if result['ran'] else '0 checked'
+    if result['failed']:
+        summary += f', {len(result["failed"])} failed'
+    if result['invalid']:
+        summary += f', {result["invalid"]} invalid'
+    if result['skipped']:
+        summary += f', {result["skipped"]} skipped'
+    return dict(failing=bool(result['failed']), summary=summary,
+                text=f'{head}{result["text"]}\n\nThis review is saved at {saved}/REVIEW.md.')
 
 
 # ---- The skill's own texts. A task's prompt of the same name (tasks/<task>/prompts/<name>.txt, or
