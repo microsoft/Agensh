@@ -75,7 +75,7 @@ def review(suite, main, rerun=None, base=None, commit='', limit=REVIEW_CHARACTER
                           output=main[case].get('output', ''), rerun=(rerun or {}).get(case),
                           **({} if base is None else dict(base=base.get(case)))))
     if not found:
-        text = head + 'No case fails.'
+        text = head.rstrip()
     else:
         for detail in DETAIL:
             body = render_failures(found, *detail)

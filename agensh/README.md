@@ -1245,6 +1245,7 @@ Python and shell sources use underscores between words. Service directories (`bo
 Before sending a change, run the checks CI runs, and an installation into a home of its own:
 
 ```bash
+python3 -m unittest discover -s tests -p 'test_tester_report.py'
 for pack in agensh/skill/skill_pack.py agensh/skill/repository_example.py tasks/*/skill_pack.py; do
   python3 -m skills check --skill-config "$pack"
 done
