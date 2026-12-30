@@ -114,6 +114,11 @@ shared context mechanism is adapted from [DeLM](https://github.com/yuzhenmao/DeL
 We support [Copilot](https://github.com/github/copilot-cli), [Codex](https://github.com/openai/codex),
 [Claude Code](https://github.com/anthropics/claude-code), and [Pi](https://github.com/earendil-works/pi) as underlying single-agent harnesses.
 
+**Try it offline.** From the repository root, run `python3 examples/recheck_after_merge.py` with
+Python 3.11+ and Git 2.32+. [Two scripted workers](examples/recheck_after_merge.py) edit different files.
+Both changes pass alone. Git merges them cleanly, but only a second check catches a combined total over 10.
+The example uses temporary Git repositories and the board in memory, without services or model calls.
+
 ## Repository structure
 
 The codebase is organized into four levels.
