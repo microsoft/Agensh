@@ -137,6 +137,7 @@ class Slot:
         self.reason: str | None = None
         # Of one that was added while the team worked: why it could not be started. Of one the user removed: what
         # it had not merged, and where that is (None until it has gone).
+        # A blocked slot can have both: the work found and why the handoff was incomplete.
         self.error: str | None = None
         self.left: list[str] | None = None
         # A new worker was brought in for it after it had retired (changes.py, reopen).
@@ -483,27 +484,21 @@ class Team:
             slot.retry_at[kind] = 0.0
             start(slot)
 
-    def tend(self, slot: Slot) -> None:
+    def tend(self, slot: Slot) -> threading.Thread | None:
         """Look after one woken worker: close its slot when its account is retired without a replacement, start
-        its router again for a new account, and start again what stopped without being asked to."""
+        its router again for a new account, and start again what stopped without being asked to. Return the thread
+        stopping a newly blocked slot so Changes.hand_off can wait for it without holding up the other workers."""
         if not slot.woken or slot.closed:
-            return
+            return None
         identity = self.identity_of(slot.name)
         if identity.get('retired'):
             self.close(slot, identity.get('unreplaced') or 'retired')
-            return
+            return None
         blocked = read_worker_json(self.run.acp / slot.name / 'blocked.json')
         if isinstance(blocked, dict):
             # Its bridge serves no further session: what the last one left could not be archived and cleared.
             log(f'{slot.name} cannot go on: {str(blocked.get("reason"))[:300]}')
-            self.close(slot, 'blocked')
-            self.close_account(slot, 'blocked')
-            # It has not retired on the board, where its claim would stand for the rest of the run.
-            status, answer, _ = http('POST', f'{self.board_url}/system/board/{BOARD}/release', dict(agent=slot.name),
-                                     {'X-Internal-Auth': self.secret}, 30)
-            if status != 200:
-                log(f'what {slot.name} had claimed is still claimed on the board (HTTP {status}): {str(answer)[:200]}')
-            return
+            return self.close(slot, 'blocked')
         if slot.bridge is not None and not slot.bridge.running():
             self._restart(slot, 'bridge', slot.bridge, self.start_bridge)
         if slot.router is not None and not slot.router.running():
@@ -513,6 +508,7 @@ class Team:
                 self.start_router(slot)
             else:
                 self._restart(slot, 'router', slot.router, self.start_router)
+        return None
 
     def close(self, slot: Slot, reason: str) -> threading.Thread | None:
         """The slot is closed: its processes are stopped, beside whatever else the run is doing (the bridge
