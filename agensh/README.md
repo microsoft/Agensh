@@ -595,6 +595,38 @@ other teams' and pass the team's chat by, and with `--no-web` the web tools.
 `config.setup(harness_tools='reduced')` in a file that builds on the pack gives a team the smaller set that
 the benchmarks have, with the sub-agents switched off ([5](#5-conditions--reference-notes)).
 
+#### Optional shared glossary
+
+[`agensh/skill/glossary_brief.py`](skill/glossary_brief.py) builds on the repository example to give every worker the
+same project terms. Name it as the skill config and set its `glossary` parameter to a TOML file with one
+`[[term]]` table per concept: a `name`, a `definition`, and optionally `replaces`, the other words for the
+same concept ([`example-glossary.toml`](skill/example-glossary.toml)). A relative path is taken from the root
+of the Agensh tree that runs, which for an installed `agensh` is the installation: give `agensh start` an
+absolute one.
+
+```bash
+config=agensh/skill/glossary_brief.py
+params=glossary=agensh/skill/example-glossary.toml
+
+python3 -m skills check --skill-config "$config" --params "$params"
+python3 -m skills export-prompts --skill-config "$config" --params "$params" --out-dir "$(mktemp -d)"
+```
+
+The exported `briefs.md` gains a `## Shared glossary` section that lists each term with its definition and
+the words it replaces, and asks workers to post a `SUGGESTION` on the board for a term that is missing.
+Agensh renders the brief once before the workers start, so every worker reads the same section. Without the
+parameter the brief is the example's own.
+
+Each term stands for one concept. `check` and `export-prompts` refuse a glossary in which a name appears
+twice, a replaced word is an entry's name (its own included), or a word is replaced twice. Names and words
+are compared without case. They also refuse a file that cannot be read or has no `[[term]]` table, a key
+other than `term` and the three above, an empty or non-text name, definition or replaced word, a replaced
+word that holds a double quote, and a control character. Text holding a variable that a worker's start fills
+in (`${MCP_BOARD}` or `${AGENT_NAME}`, say) is refused too: it would otherwise be rewritten in every worker's
+copy.
+
+Its tests run with `python3 -m unittest agensh.skill.tests.test_glossary_brief`.
+
 ### 2.7 What a Run Keeps
 
 | Path under `~/.agensh` | What |
