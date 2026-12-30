@@ -18,6 +18,8 @@ the verification commands an agent reports.
 | `store.py`, `schema.sql` | The task's database: one SQLite file (WAL), shared with the workers' routers, and its tables |
 | `requirements.txt` | Pinned Python dependencies (`install.sh` installs them into the skill's own Python) |
 
+With the packages in `requirements.txt` installed, run `python -m unittest discover -s tests` from this directory.
+
 The workers' side is [`core/agent/mcp/board.cjs`](../agent/mcp/board.cjs): single-board stdio MCP
 tools for read, write, grep, unfold, the change and deletion of notes, and worker retirement (`BOARD_IDS` must name exactly one board).
 
@@ -63,7 +65,8 @@ reaches everybody else as a new note does, and names the version the reader know
 note was deleted is told, in one line and once, to those who have read it or wrote it. All views show a note
 as it is now, `grep` included, and `unfold` says of an old label what became of it. A change to a note that
 somebody has changed or deleted meanwhile is refused, and the answer says what it is now. A claim that its
-author changes is its one claim from then on; one whose author has left stays nobody's. A summary that is changed is still
+author changes is its one claim from then on; one whose author has left stays nobody's. Editing a previous
+holder's claim leaves the current worker's claim in that slot intact. A summary that is changed is still
 its author's on that work, and a `FAIL` that is deleted, or made another kind of note, strikes it no more.
 
 The record stays: a change is a row of its own in `board_gists`, with the row it takes the place of

@@ -75,3 +75,7 @@ jobs:
           HOME="$RUNNER_TEMP/home" ./install.sh
       - name: Check the installation
         run: HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/home/.agensh/bin/agensh" doctor
+      - name: Check board claim edits
+        working-directory: core/board-service
+        run: |
+          "$RUNNER_TEMP/home/.agensh/opt/venv/bin/python" -m unittest discover -s tests
