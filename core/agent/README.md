@@ -324,7 +324,9 @@ running, a generation that ended and could not be archived, or a session whose s
 minutes and five times in a row, for another reason than the team's repository not answering (a set-up
 that fails is a `session.error` in the worker's events meanwhile). The bridge then says so in `blocked.json`
 beside its socket: the launcher closes the slot (`blocked`), retires the account that waits there and frees what it had claimed on the board, so
-that the run does not wait for a worker that cannot come. A bridge that starts again finds a
+that the run does not wait for a worker that cannot come. After the bridge stops, the launcher reports any
+[unfinished work](../../agensh/README.md#29-troubleshooting) it can confirm. The harness posts an `OBSERVED`
+note, not a `RETIRE` on the worker's behalf. A bridge that starts again finds a
 generation that is still open and continues it, or archives what an ended one left.
 
 Check a run's archives with `python3 core/agent/archive.py check <run directory>`.

@@ -684,6 +684,15 @@ run the team in a container, as a benchmark does ([tasks/README.md](../tasks/REA
   session any more, which counts the same. Put that right and continue the task. A worker whose session
   cannot even be set up five times in a row, over ten minutes or more, has its slot closed, with the
   reason in the run's status; the run goes on with the others.
+- **A worker that cannot start another session** (`"ended": "blocked"` in `agensh status <task> --json`):
+  Agensh asks the board to release its claims without waiting for shutdown. Once the worker stops, the
+  harness posts one `OBSERVED` note if it finds unfinished work to share. Unfold it for pull request
+  numbers, unmerged branches or a mention of local changes. The other workers decide what to claim.
+  Agensh does not assign, copy or apply the work. Temporary failures do not trigger a handoff.
+
+  In the worker's JSON status, `left` lists recovery paths and archive warnings. `[]` means the inspection
+  found nothing. An `error` reports a failed release, incomplete inspection or unconfirmed notice. Work
+  that may be yours in a `--workspace-from` copy stays in `left`, off the board.
 - **`not delivered yet`** in a result: Gitea did not answer when the run ended (start it: `agensh gitea
   start`), or the result could not be put into your repository, for the reason it gives. Put that right, and run
   `agensh result <task>`.
@@ -1249,6 +1258,7 @@ for pack in agensh/skill/skill_pack.py agensh/skill/repository_example.py tasks/
   python3 -m skills check --skill-config "$pack"
 done
 python3 -m skills check --skill-config agensh/skill/skill_pack.py --skills adaptive_n_agent
+python3 -m unittest discover -s tests -p 'test_worker_handoffs.py'
 git ls-files '*.py' | xargs python3 -m py_compile
 git ls-files '*.sh' bin/agensh | xargs -n1 bash -n
 git ls-files '*.js' '*.cjs' '*.mjs' | xargs -n1 node --check

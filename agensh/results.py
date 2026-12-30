@@ -13,6 +13,8 @@ import fcntl
 import json
 import sqlite3
 import time
+from collections.abc import Iterator
+from itertools import count, islice
 
 from . import bar, bootstrap
 from .gitea import Gitea
@@ -63,17 +65,28 @@ class Unreachable(Failure):
 
 
 def paged(gitea: Gitea, path: str, limit: int = 500) -> list:
-    items, page = [], 1
+    return list(islice(page_items(gitea, path), limit))
+
+
+def page_items(gitea: Gitea, path: str, *, strict: bool = False) -> Iterator[dict]:
+    """Read Gitea's issues or pull requests a page at a time. A handoff needs the whole list: report a
+    failed or repeated page without losing the pull requests already seen."""
     joiner = '&' if '?' in path else '?'
-    while len(items) < limit:
+    seen = set()
+    for page in count(1):
         status, batch = gitea.api('GET', f'{path}{joiner}limit=50&page={page}')
-        if status != 200 or not isinstance(batch, list) or not batch:
+        if status != 200 or not isinstance(batch, list):
+            if strict:
+                raise Unreachable(f'Gitea could not list {path} (HTTP {status})')
             break
-        items += batch
+        if strict and len(batch) == 50:
+            numbers = tuple(item['number'] for item in batch)
+            if numbers in seen:
+                raise Unreachable(f'Gitea repeated a page of {path}')
+            seen.add(numbers)
+        yield from batch
         if len(batch) < 50:
             break
-        page += 1
-    return items[:limit]
 
 
 def read_main(gitea: Gitea, base: str, patience: tuple[int, ...] | None = None) -> dict | None:

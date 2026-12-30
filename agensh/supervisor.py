@@ -345,10 +345,12 @@ class Supervisor:
                          state='closed' if slot.closed else 'idle' if slot.woken else 'not started')
             if slot.closed:
                 entry['ended'] = slot.reason
-                if slot.error:
-                    entry['error'] = slot.error
                 if slot.left is not None:
                     entry['left'] = slot.left
+                if slot.error:
+                    entry['error'] = slot.error
+                elif slot.reason == 'blocked' and slot.left is None and self.ended.is_set():
+                    entry['error'] = 'the run ended before the handoff finished'
             elif slot.woken:
                 progress = self.progress_of(slot)
                 if progress.agents or progress.last.get('event') in ('turn.begin', 'tool.begin', 'tool.end'):
@@ -852,7 +854,9 @@ class Supervisor:
             self.tend_service('the way to the model provider', team.route.service, team.route.service.start)
         self.tend_gitea()
         for slot in team.slots.values():
-            team.tend(slot)
+            closer = team.tend(slot)
+            if closer is not None:
+                self.changes.hand_off(slot, closer)
         answers = self.answers()        # before the changes: what a hook asked for came before its answer
         self.changes.take()
         woken = [slot for slot in team.slots.values() if slot.woken]
@@ -860,8 +864,11 @@ class Supervisor:
         outcome = None
         if closed:
             outcome = stop_outcome(request)
-        elif settled and woken and all(slot.closed for slot in woken):
-            outcome = closed_outcome(woken)
+        elif woken and all(slot.closed for slot in woken):
+            if settled:
+                outcome = closed_outcome(woken)
+            elif self.ramp_done.is_set() and self.changes.adding is None:
+                return None        # Only departures are pending. No worker can be stalled.
         elif idle and settled and self.team_is_idle(max(IDLE_TOLD, idle - self.stood_before())):
             outcome = DONE, (f'every worker that was left had ended its turn, and nothing had happened for '
                              f'{idle / 60:g} minutes')

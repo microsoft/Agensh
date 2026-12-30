@@ -11,6 +11,8 @@ How far it is with them is in status.json.
              have retired with nothing left to do, before the run's last 15 minutes
     remove   the worker's processes are stopped, whatever it does, and its account is retired without a
              replacement; a RETIRE on the board says so, with what it had not merged and where that is
+
+A worker that can go on no more (Team.tend) leaves the team here too, without a request (Changes.hand_off).
 """
 
 from __future__ import annotations
@@ -22,12 +24,13 @@ import tarfile
 import threading
 import time
 import traceback
+from collections.abc import Iterator
 from pathlib import Path
 
 from . import bootstrap
 from .gitea import Gitea
 from .paths import CORE
-from .results import CLOSED, paged
+from .results import CLOSED, page_items, paged
 from .run import BOARD, WORKERS_LIMIT, Run, slot_names
 from .team import Slot
 from .util import Failure, http, load_module, log, now_ms, read_json, write_json
@@ -56,7 +59,7 @@ class Changes:
         return self.supervisor.team
 
     def under_way(self) -> bool:
-        """Whether a worker is being added or removed: the run is neither idle nor over then."""
+        """Whether a worker is being added, removed or handed off: the run is neither idle nor over then."""
         return self.adding is not None or any(thread.is_alive() for thread in self.removing)
 
     def settle(self, timeout: float) -> None:
@@ -203,28 +206,97 @@ class Changes:
         log(f'{slot.name} is removed')
         self.supervisor.heartbeat_soon()
 
+    # ---- hand off
+    def hand_off(self, slot: Slot, closer: threading.Thread) -> None:
+        """Keep the run alive for the handoff without making the other workers wait."""
+        thread = threading.Thread(target=self.tell_unfinished, args=(slot, closer), name=f'hand off {slot.name}',
+                                  daemon=True)
+        thread.start()
+        self.removing.append(thread)
+
+    def tell_unfinished(self, slot: Slot, closer: threading.Thread) -> None:
+        """Release the claims now. Once the worker has stopped, post a harness observation, not a retirement
+        on the worker's behalf. Keep recovery paths and errors in the user's status, off the board."""
+        team, left, shared = self.team, [], []
+
+        def failed(reason: str) -> None:
+            slot.error = f'{slot.error}; {reason}' if slot.error else reason
+            log(f'{slot.name}: {reason}')
+
+        try:
+            # It has not retired on the board, where its claim would stand for the rest of the run.
+            team.ask_service(f'{team.board_url}/system/board/{BOARD}/release', dict(agent=slot.name))
+        except Failure as error:
+            failed(f'could not confirm the release of its claims: {error}')
+        team.close_account(slot, 'blocked')
+        closer.join()
+        try:
+            if any(service is not None and service.running() for service in (slot.bridge, slot.router)):
+                raise Failure('the worker has not stopped')
+            for place, notice in inventory(self.run, slot.name, self.supervisor.gitea, strict=True):
+                left.append(place)
+                if notice and notice not in shared:
+                    shared.append(notice)
+            slot.left = left
+        except Exception as error:
+            failed(f'could not finish inspecting {self.run.work / slot.name}: {type(error).__name__}: {error}')
+            slot.left = left or None        # [] means a complete, empty inventory
+        if shared:
+            detail = 'Check what is still needed before claiming it:\n' + '\n'.join(f'- {item}' for item in shared)
+            status, answer, _ = http('POST', f'{team.board_url}/board/{BOARD}/note', dict(
+                thread_id=team.environment.get('BOARD_OPERATOR', 'harness'), type='OBSERVED',
+                content=f'{slot.name} stopped. Unfinished work: see detail.', detail=detail),
+                {'X-Internal-Auth': team.secret}, 30)
+            if status != 200 or not isinstance(answer, dict) or answer.get('status') != 'admitted':
+                failed(f'could not confirm the handoff on the board (HTTP {status})')
+        self.supervisor.heartbeat_soon()
+
 
 def left_behind(run: Run, slot: str, gitea: Gitea) -> list[str]:
     """What a worker that has been stopped had not merged, each with where it is: the commits of its branches, its
     open pull requests, and what it had not committed."""
-    spec, checkout = run.spec, run.work / slot
-    accounts = {entry.get('username') for entry in [read_json(run.identities / slot / 'current.json'),
-                                                    *(read_json(run.identities / slot / 'retired.json') or [])]
-                if isinstance(entry, dict)}
-    base = f'/repos/{spec["org"]}/{spec["repository"]}'
-    pulls = [pull for pull in paged(gitea, base + '/pulls?state=all&sort=recentupdate')
-             if (pull.get('user') or {}).get('login') in accounts]
-    merged = [pull['number'] for pull in pulls if pull.get('merged')]
-    found = [f'open pull request #{pull["number"]}, {pull.get("title")}: {pull.get("html_url")}'
-             for pull in pulls if pull.get('state') == 'open']
+    return [place for place, _ in inventory(run, slot, gitea)]
 
+
+def inventory(run: Run, slot: str, gitea: Gitea, *, strict: bool = False) -> Iterator[tuple[str, str]]:
+    """Yield the user's recovery location and a pointer for the team ('' for private items). Automatic handoffs
+    (`strict`) need confirmed work. Report an incomplete inspection without losing earlier findings."""
+    spec, checkout = run.spec, run.work / slot
+
+    def told(what: str) -> str:
+        """In a copy of the user's checkout it may be the user's: it came with branches, stashes and files."""
+        return '' if spec.get('workspace_from') else what
+
+    accounts = {entry['username'] for entry in [read_json(run.identities / slot / 'current.json'),
+                                               *(read_json(run.identities / slot / 'retired.json') or [])]
+                if isinstance(entry, dict) and entry.get('username')}
+    base = f'/repos/{spec["org"]}/{spec["repository"]}'
+    path = base + '/pulls?state=all&sort=recentupdate'
+    pulls = page_items(gitea, path, strict=True) if strict else paged(gitea, path)
+    merged = []
+    for pull in pulls:
+        if (pull.get('user') or {}).get('login') not in accounts:
+            continue
+        if pull.get('merged'):
+            merged.append(pull['number'])
+        if pull.get('state') == 'open':
+            number = f'open pull request #{int(pull["number"])}'
+            yield f'{number}, {pull.get("title")}: {pull.get("html_url")}', number
+
+    if strict and (checkout / '.git').exists() and not bootstrap.own_git_directory(checkout):
+        raise Failure('the checkout does not keep its own Git directory')
     if (checkout / '.git').is_dir():
         admin = gitea.admin()
         env = bootstrap.git_environment(admin['username'], admin['token'], gitea.url)
+        local = bootstrap.git_environment()
 
-        def git(*arguments: str) -> str:
-            done = subprocess.run(['git', '-c', 'core.fsmonitor=false', '-C', str(checkout), *arguments], env=env,
+        def git(*arguments: str, missing: bool = False) -> str:
+            # The token is for the fetches: `git status` may run a filter that the checkout names.
+            done = subprocess.run(['git', '-c', 'core.fsmonitor=false', '-C', str(checkout), *arguments],
+                                  env=env if arguments[0] == 'fetch' else local,
                                   capture_output=True, text=True, errors='replace', timeout=600)
+            if strict and done.returncode and not (missing and done.returncode == 1):
+                raise Failure(f'git {arguments[0]} failed (exit {done.returncode})')
             return done.stdout.strip() if done.returncode == 0 else ''
 
         git('fetch', '--quiet', '--no-tags', '--prune', bootstrap.repository_url(gitea.url, spec['org'], spec['repository']),
@@ -233,31 +305,65 @@ def left_behind(run: Run, slot: str, gitea: Gitea) -> list[str]:
         if merged:
             git('fetch', '--quiet', '--no-tags', bootstrap.repository_url(gitea.url, spec['org'], spec['repository']),
                 *(f'+refs/pull/{number}/head:refs/agensh-merged/{number}' for number in merged))
+        if strict:
+            # A local branch can have a different name, have been deleted, or belong to a reviewer. Only
+            # announce actual remote branches whose tip was committed by a holder of this slot.
+            own = {bootstrap.worker_address(account) for account in accounts}
+            remote = git('for-each-ref', '--format=%(refname:lstrip=3) %(committeremail:trim)',
+                         '--no-merged=refs/remotes/origin/main', 'refs/remotes/origin')
+            for line in remote.splitlines():
+                name, _, committer = line.partition(' ')
+                if name == 'HEAD' or committer not in own:
+                    continue
+                if merged and not git('rev-list', '-1', f'refs/remotes/origin/{name}', '--not', '--glob=refs/agensh-merged/*'):
+                    continue
+                branch = f'the branch {name}, pushed, not merged'
+                yield f'{branch}: in the team\'s repository', branch
+
+        def commits(number: int) -> str:
+            return f'{number} commit{"s" if number > 1 else ""}'
+
         branches = [(name, f'refs/heads/{name}') for name in
                     git('for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads').splitlines()]
-        if not git('symbolic-ref', '--quiet', 'HEAD'):
+        if not git('symbolic-ref', '--quiet', 'HEAD', missing=True):
             branches.append((f'no branch ({git("rev-parse", "HEAD")[:12]})', 'HEAD'))
-        if git('rev-parse', '--verify', '--quiet', 'refs/stash'):
+        if git('rev-parse', '--verify', '--quiet', 'refs/stash', missing=True):
             branches.append(('the stash', 'refs/stash'))
         for name, ref in branches:
+            if strict:
+                by = git('log', '--no-show-signature', '--format=%ce', ref, '--not', '--remotes=origin',
+                         '--glob=refs/agensh-merged/*').splitlines()
+                if not by or (by[0] not in own and by[0].endswith(bootstrap.worker_address(''))):
+                    continue        # Already pushed, or a teammate's branch checked out for review.
+                count = sum(email in own for email in by)
+                notice = f'{commits(count or len(by))} not pushed, in its checkout'
+                yield f'{commits(len(by))} on {name}, not pushed: in {checkout}', notice if count else told(notice)
+                continue
             ahead = int(git('rev-list', '--count', ref, '--not', 'refs/remotes/origin/main', '--glob=refs/agensh-merged/*') or 0)
             unpushed = int(git('rev-list', '--count', ref, '--not', '--remotes=origin') or 0)
             if ahead and unpushed:
-                found.append(f'{unpushed} commit{"s" if unpushed > 1 else ""} on {name}, not pushed: in {checkout}')
+                yield f'{commits(unpushed)} on {name}, not pushed: in {checkout}', ''
             elif ahead:
-                found.append(f'the branch {name}, pushed, not merged: in the team\'s repository')
+                yield f'the branch {name}, pushed, not merged: in the team\'s repository', ''
+        if strict and git('status', '--porcelain', '--ignore-submodules=all'):
+            yield f'what it had not committed: in {checkout}', told('uncommitted changes, in its checkout')
 
     generations = sorted(path.parent for path in (run.trajectories / slot).glob('*/manifest.json')
                          if path.parent.name != 'shutdown')
     if generations:
         archive, manifest = generations[-1] / 'state.tar.gz', read_json(generations[-1] / 'manifest.json') or {}
         if manifest.get('status') != 'complete':
-            found.append(f'its checkout as it left it, which could not be archived: {checkout}')
+            yield f'its checkout as it left it, which could not be archived: {checkout}', ''
         else:
             with tarfile.open(archive) as bundle:
                 if any(entry.name == 'workspace.patch' or entry.name.startswith('workspace/') for entry in bundle):
-                    found.append(f'what it had not committed: workspace.patch and workspace/ in {archive}')
-        found += [f'a repository of its own: {entry["kept"]}' for entry in manifest.get('set_aside') or [] if entry.get('kept')]
-        found += [f'its checkout as it left it, {checkout}: {entry.get("reason")}' for entry in manifest.get('unarchived') or []
-                  if entry.get('entry') == 'workspace']
-    return found
+                    yield (f'what it had not committed: workspace.patch and workspace/ in {archive}',
+                           told('uncommitted changes, in its archive'))
+        for entry in manifest.get('set_aside') or []:
+            if entry.get('kept'):
+                yield f'a repository of its own: {entry["kept"]}', told('a repository of its own, set aside')
+        for entry in manifest.get('unarchived') or []:
+            if entry.get('entry') == 'workspace':
+                yield f'its checkout as it left it, {checkout}: {entry.get("reason")}', ''
+            elif strict and str(entry.get('entry')).startswith('workspace/'):
+                yield f'{entry["entry"]} could not be archived: {entry.get("reason")}', ''
