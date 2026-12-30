@@ -991,7 +991,7 @@ async def post_edit(board_id: str, edit: EditIn, x_internal_auth: str = Header('
         entry = {"ts": float(row["ts_epoch"]), "thread_id": row["thread_id"], **clean, "_expires_at": expires_at,
                  "delegation_id": row["delegation_id"], "_changed_by": edit.thread_id, "_changed_ts": now}
         number = await _replace(board_id, row, entry, detail)
-        if clean["type"] == "CLAIM" and row["thread_id"] == edit.thread_id and CLAIM_TTL_SECONDS is None:
+        if clean["type"] == "CLAIM" and expires_at is None:
             _release_claims(board_id, edit.thread_id, but=number)
     return NoteOut(status="admitted", gist_id=number, label=f"G{number}")
 
