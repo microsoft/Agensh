@@ -25,6 +25,8 @@ jobs:
           python -m skills check --skill-config tasks/programbench/skill_pack.py
           python -m skills check --skill-config tasks/deepswe/skill_pack.py
           python -m skills check --skill-config tasks/tbscience/skill_pack.py
+      - name: Check the offline two-worker example
+        run: python examples/recheck_after_merge.py
 
   router:
     runs-on: ubuntu-latest
