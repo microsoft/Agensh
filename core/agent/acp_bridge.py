@@ -55,10 +55,9 @@ sys.stderr.flush()
 
 AGENT_NAME = os.environ['AGENT_NAME']
 HARNESS = os.environ['AGENT_HARNESS']
-# Copilot says its token use over ACP, with its answer to every prompt, and in its own log of the session, after
-# every model call: the bridge records it. The adapters of the other harnesses record it themselves
-# (usage_record.py).
-USAGE_OVER_ACP = HARNESS == 'copilot'
+# OpenCode reports usage per prompt. Copilot reports running totals and logs individual calls.
+# The other harnesses' adapters record their own usage (usage_record.py).
+USAGE_OVER_ACP = HARNESS in ('copilot', 'opencode')
 USAGE_LOG_SECONDS = 2.0
 slot_dir = Path(os.environ['AGENT_SLOT_DIR']).resolve()
 workspace = Path(os.environ['AGENT_WORKSPACE']).resolve()
@@ -592,7 +591,7 @@ def serve_connection(client_sock, peer_id):
     hearing = threading.Lock()          # what the harness says is read by one at a time (supersede answers in its place)
     used = UsageRecord(turn / USAGE_FILE, HARNESS, identity['username']) if USAGE_OVER_ACP else None
     used_lock = threading.Lock()
-    usage_log = SessionLog(used, spawned_at, agent=tap.agent_works if OWN_TOOLS else None) if used is not None else None
+    usage_log = SessionLog(used, spawned_at, agent=tap.agent_works if OWN_TOOLS else None) if HARNESS == 'copilot' else None
 
     def read_usage():
         # A worker's prompt may last for hours: its calls are counted as the log of the session gets them, and
@@ -657,7 +656,10 @@ def serve_connection(client_sock, peer_id):
                 result = message.get('result')
                 if used is not None and prompted and isinstance(result, dict) and result.get('usage'):
                     with used_lock:
-                        used.advance(acp_usage(result['usage']), prompted)
+                        if HARNESS == 'opencode':
+                            used.called(acp_usage(result['usage']), prompted)
+                        else:
+                            used.advance(acp_usage(result['usage']), prompted)
 
     def end_child():
         """Cancel live ACP work before any EOF or process-tree teardown."""

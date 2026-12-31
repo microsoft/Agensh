@@ -1151,7 +1151,7 @@ def install(base: Path, harnesses: list[str] | None, link: bool = False, force: 
         make_current(base, placed)
         command = install_command(base, app)
         # What nobody runs from any more goes; what a team is running from does with a later installation.
-        from .cli import running
+        from .cli import harness_module, running
         going = bool(running())
         if not going:
             used = in_use(base)
@@ -1164,9 +1164,9 @@ def install(base: Path, harnesses: list[str] | None, link: bool = False, force: 
     if kept:
         say('the team that is running now goes on with the version it was started with; what is started from now on has this one')
     chosen = list(HARNESSES) if harnesses is None else harnesses
-    if not any(harness_here(harness) for harness in HARNESSES):
-        say('WARNING: this system has none of Claude Code, Codex and Copilot, as far as this sees: a team needs the one '
-            'you call it from, installed and signed in')
+    workers = harness_module()
+    if not any(harness_here(name) for name in HARNESSES) and not any(workers.harness_binary(name) for name in workers.HARNESSES):
+        say('WARNING: no worker harness found. Install and sign in to Claude Code, Codex, Copilot, Pi or OpenCode.')
     new = [harness for harness in chosen if not (harness_dirs()[harness] / 'skills/agensh/SKILL.md').exists()]
     skills = install_skill(command, chosen, band)
     record = dict(record, app=str(app), link=link,

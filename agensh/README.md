@@ -48,7 +48,7 @@ revision, the image digests, the harness release and the run's `config.json`.
 
 ## 1. Architecture & Repository Layout
 
-A team is a set of workers, each a session of one harness (Claude Code, Codex, Copilot or Pi), that share a
+A team is a set of workers, each a session of one harness (Claude Code, Codex, Copilot, Pi or OpenCode), that share a
 workspace (a Gitea repository), a message interface (Mattermost) and a shared context (the board). There
 is no orchestrator among them: each worker claims work, does it, merges it and picks the next thing. What
 runs around them is:
@@ -187,10 +187,14 @@ later one picks the run up.
 
 The command is `~/.agensh/bin/agensh`. Where `~/.local/bin` exists, `install.sh` also links it there; when
 `agensh` alone still does not find it, `install.sh` says so, and `export PATH="$HOME/.agensh/bin:$PATH"`
-helps. In a terminal, `agensh start` needs `--harness claude`, `codex`, `copilot` or `pi`: called from a session
-of one of the first three, it takes that one. Pi is a harness for the workers alone: the skill is not
-installed into it. Name it with `--harness pi`, also from a session of another harness; the workers are the
-`pi` on your `PATH`, with your login, model and settings.
+helps. In a terminal, choose a worker harness with `--harness claude`, `codex`, `copilot`, `pi` or `opencode`.
+Agensh detects the first three when called from one of their sessions. Pi and OpenCode are worker
+harnesses only. Install the command with `./install.sh --harness none` if you only use these workers.
+
+For OpenCode, install and sign in to the CLI, check that `agensh doctor` finds it on your `PATH` (or set
+`OPENCODE_BIN`), then run `agensh start --harness opencode --workers 2 --request-file task.md`. To select
+a model, add `--model provider/model`. Configure effort and context limits in OpenCode. Workers run
+unattended with your permissions. See [what a team can do](#28-what-a-team-can-do-on-your-system).
 
 ```bash
 agensh start --task <name> --request-file <file> [--continue] [--workers <n>] [--hours <h>] ...
@@ -361,7 +365,9 @@ cache and written to it included) and the output tokens; the last line adds the 
 is counted call by call as it streams and by its own totals with every turn's result, Codex by the
 totals it reports after every call, Copilot by the record it adds to its own log of the session after
 every call (1.0.129; the calls that compact a session's context included) and by the totals its process
-reports with the answer to every prompt (1.0.78 and later), Pi by what it says of every call; a harness that says nothing has no counts. These are the harness's own
+reports with the answer to every prompt (1.0.78 and later), Pi by what it says of every call, and
+OpenCode by the usage it returns at the end of each prompt. OpenCode 1.x may report only the last model
+call of a multi-call turn. A harness that says nothing has no counts. These are the harness's own
 numbers, kept in each generation's archive (`trajectories/<worker>/<generation>/usage.json`); a
 benchmark's token budget and report are counted by the model proxy instead (sections 3 and 4).
 
@@ -1240,7 +1246,7 @@ This project is licensed under the [MIT License](../LICENSE).
 Python and shell sources use underscores between words. Service directories (`board-service`,
 `mini-router`, `secret-service`) are hyphenated, as are conventional tool-required names such as
 `package-lock.json`. Harness-specific worker code lives in `core/agent/claude`, `core/agent/codex`,
-`core/agent/copilot` and `core/agent/pi`; shared runtime code lives in `core/agent`.
+`core/agent/copilot`, `core/agent/pi` and `core/agent/opencode`. Shared runtime code lives in `core/agent`.
 
 Before sending a change, run the checks CI runs, and an installation into a home of its own:
 

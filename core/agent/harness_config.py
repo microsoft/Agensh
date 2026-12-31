@@ -1,7 +1,7 @@
 """Resolve the settings of the harness a team's workers run, and where each harness keeps what a session needs.
 
 A worker runs the harness the skill was called from (Claude Code, Codex or Copilot) or the one that was named
-(Pi too), as it is installed and configured on this system: its login, its model and its own limits. A
+(Pi and OpenCode too), as it is installed and configured on this system: its login, its model and its own limits. A
 setting given here (a model, a reasoning effort, a context or output budget) overrides the harness's own for
 the team's sessions; one left out is the harness's.
 """
@@ -21,20 +21,21 @@ import urllib.request
 from functools import lru_cache
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / 'config/harness.json'
-HARNESSES = ('claude', 'codex', 'copilot', 'pi')
+HARNESSES = ('claude', 'codex', 'copilot', 'pi', 'opencode')
 # How a program of this directory starts another: without the user's PYTHONPATH, which may name packages of
 # another Python. The harness and the commands it runs keep it. Its files are UTF-8, whatever the user's locale is.
 OWN_PYTHON = (sys.executable, '-E', '-X', 'utf8')
 # The npm package of each harness, which a benchmark's team image installs.
 PACKAGES = {'copilot': '@github/copilot', 'codex': '@openai/codex', 'claude': '@anthropic-ai/claude-code',
-            'pi': '@earendil-works/pi-coding-agent'}
+            'pi': '@earendil-works/pi-coding-agent', 'opencode': 'opencode-ai'}
 # The command of each harness on this system; <HARNESS>_BIN names another.
-BINARIES = {'claude': 'claude', 'codex': 'codex', 'copilot': 'copilot', 'pi': 'pi'}
+BINARIES = {'claude': 'claude', 'codex': 'codex', 'copilot': 'copilot', 'pi': 'pi', 'opencode': 'opencode'}
 # Where a harness's latest release is looked up (the package's `latest` tag); HARNESS_REGISTRY names another.
 REGISTRY = 'https://registry.npmjs.org'
 # The releases this tree was last run with. A newer one may change what its adapter relies on (Claude Code's
 # stream-json events, Codex's app-server protocol, Copilot's options, Pi's RPC mode).
-VERIFIED_VERSIONS = {'copilot': '1.0.129', 'codex': '0.180.0', 'claude': '2.1.312', 'pi': '1.11.0'}
+VERIFIED_VERSIONS = {'copilot': '1.0.129', 'codex': '0.180.0', 'claude': '2.1.312', 'pi': '1.11.0',
+                     'opencode': '1.18.31'}
 # What a tool result may hold when no budget is configured: the board's tools return up to a whole board.
 MCP_OUTPUT_BYTES = 1048576
 VERSION = re.compile(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
@@ -104,9 +105,11 @@ MCP_SERVERS = ('board', 'gitea', 'mattermost')
 def mcp_tool_prefix(kind, server):
     """What the harness puts before an MCP server's tool names, so the model calls `board_write` of the
     board server as `board-board_write` under Copilot and as `mcp__board__board_write` under Claude Code,
-    Codex and Pi."""
+    Codex and Pi, and as `board_board_write` under OpenCode."""
     if kind not in HARNESSES:
-        raise ValueError('Harness must be claude, codex, copilot or pi')
+        raise ValueError('Harness must be claude, codex, copilot, pi or opencode')
+    if kind == 'opencode':
+        return f'{server}_'
     return f'{server}-' if kind == 'copilot' else f'mcp__{server}__'
 
 
@@ -258,7 +261,7 @@ def load_config(overrides=None, environ=None):
     defaults.update({key: value for key, value in (overrides or {}).items() if value is not None})
     harness = defaults['harness']
     if harness not in HARNESSES:
-        raise ValueError('AGENT_HARNESS must be claude, codex, copilot or pi'
+        raise ValueError('AGENT_HARNESS must be claude, codex, copilot, pi or opencode'
                          + ('' if harness else ' (none was named or detected)'))
     model = defaults['model']
     if model in (None, ''):
@@ -308,6 +311,11 @@ def load_config(overrides=None, environ=None):
     if harness == 'pi' and (prompt, output, fraction) != (None, None, None):
         raise ValueError("Pi has its context window, its output limit and its compaction from its own settings "
                          "(models.json, settings.json): prompt_tokens, output_tokens and compact_fraction are not for it")
+    if harness == 'opencode':
+        if model and not re.fullmatch(r'[^/\s]+/\S+', model):
+            raise ValueError('OpenCode takes a model as provider/model')
+        if any(value is not None for value in (effort, prompt, output, fraction)):
+            raise ValueError('Set reasoning effort, context, output and compaction in OpenCode itself')
     return HarnessConfig(harness, model, effort, prompt, output, tool_bytes, fraction)
 
 
