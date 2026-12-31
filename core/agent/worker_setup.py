@@ -10,7 +10,7 @@ credentials in them, and runs the harness's setup on the result (worker_session.
 harness is the one named by AGENT_HARNESS, as it is installed on this system: it runs as this user, in the
 worker's checkout of the team's repository.
 
-    AGENT_NAME, AGENT_HARNESS           the worker's slot and its harness (claude, codex, copilot or pi)
+    AGENT_NAME, AGENT_HARNESS           the worker's slot and its harness (claude, codex, copilot, pi or opencode)
     AGENT_SLOT_DIR, AGENT_WORKSPACE     the worker's own directory, and its checkout of the team's repository
     ACP_SOCKET_PATH                     the bridge's socket, which the worker's router connects to
     ACP_TRAJECTORY_DIR                  where the worker's generations are archived
@@ -43,7 +43,7 @@ from harness_config import HARNESSES, OWN_PYTHON, load_config, mcp_tool_prefixes
 
 PLACEHOLDER = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}')
 # The harnesses that are told which MCP tools the team does not use (the others see only the allowed ones).
-DENY_TOOLS = ('codex', 'copilot', 'pi')
+DENY_TOOLS = ('codex', 'copilot', 'pi', 'opencode')
 
 
 def required(name):

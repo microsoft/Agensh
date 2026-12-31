@@ -45,7 +45,8 @@ from .mattermost import ADMIN_USER as CHAT_ADMIN, Mattermost
 from .model_route import ModelRoute, find as find_provider
 from .paths import CORE, ROOT, Install
 from .run import BEAT_SECONDS, BOARD, DONE, ENDED, FAILED, FINISHING, RUNNING, STARTING, STOPPED, Run
-from .team import RESTART_DELAYS, RESTART_LIMIT, SETTLED_SECONDS, Team, close_accounts
+from .team import (CATCHUP_SECONDS, LARGE_TEAM_SETUP_SECONDS, RESTART_DELAYS, RESTART_LIMIT, SETTLED_SECONDS,
+                   STARTING_WORKERS, Slot, Team, close_accounts)
 from .util import (OWN_PYTHON, RUN_TAG, Failure, boot_id, git_problem, kill_tagged, load_module, log,
                    no_proxy_for_this_host, now_ms, pid_namespace, private_dir, read_json, write_json)
 
@@ -181,6 +182,7 @@ class Progress:
     def __init__(self, path: Path):
         self.path, self.offset, self.rest = path, 0, b''
         self.at = 0.0
+        self.prompted = False
         self.failures = 0
         self.error: str | None = None
         # The last of the worker's own events (its turns, tools and sessions), and its sub-agents that are at work:
@@ -218,6 +220,8 @@ class Progress:
             if not isinstance(record, dict):
                 continue
             event = record.get('event')
+            if event == 'turn.begin':
+                self.prompted = True
             if event == 'agent.begin':
                 self.agents.add(str(record.get('call')))
             elif event == 'agent.end':
@@ -520,6 +524,22 @@ class Supervisor:
         schedule = load_module('agensh_wake_schedule', CORE / 'common/wake_schedule.py')
         return schedule.stagger_at(schedule.parse(self.spec.get('wake_schedule') or None), elapsed)
 
+    def wait_for_startup(self, slot: Slot) -> None:
+        """A listening bridge can still be cloning the repository or starting the harness. Give the workers
+        already woken time to reach their first prompt before starting more. Only the watch thread reads the
+        event files. A worker that never gets there stops counting after the chat catch-up and setup budgets."""
+        while not slot.closed and not self.stopping.is_set():
+            cutoff = time.monotonic() - (CATCHUP_SECONDS + LARGE_TEAM_SETUP_SECONDS)
+            starting = 0
+            for other in self.team.slots.values():
+                if other.woken and not other.closed and other.woken_at > cutoff:
+                    progress = self.progress.get(other.name)
+                    if progress is None or not progress.prompted:
+                        starting += 1
+            if starting < STARTING_WORKERS:
+                return
+            self.stopping.wait(0.5)
+
     def wake_all(self) -> None:
         """Wake the workers one after another, a stagger apart (core/common/wake_schedule.py): the first ones
         have read the task and claimed their part of it when the next ones begin."""
@@ -527,6 +547,7 @@ class Supervisor:
         try:
             began = time.monotonic()
             for slot in team.slots.values():
+                self.wait_for_startup(slot)
                 if self.stopping.is_set():
                     return
                 if slot.closed:

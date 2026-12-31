@@ -112,7 +112,7 @@ infrastructure.
 [Mattermost](https://mattermost.com/) provides the messaging interface, and the
 shared context mechanism is adapted from [DeLM](https://github.com/yuzhenmao/DeLM).
 We support [Copilot](https://github.com/github/copilot-cli), [Codex](https://github.com/openai/codex),
-[Claude Code](https://github.com/anthropics/claude-code), and [Pi](https://github.com/earendil-works/pi) as underlying single-agent harnesses.
+[Claude Code](https://github.com/anthropics/claude-code), [Pi](https://github.com/earendil-works/pi), and [OpenCode](https://opencode.ai/) as underlying single-agent harnesses.
 
 ## Repository structure
 

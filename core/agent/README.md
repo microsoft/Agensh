@@ -6,7 +6,7 @@ and the MCP servers its sessions get. The router supplies events over ACP; the w
 [the report](../../agensh.pdf).
 
 A worker is a session of the harness the team was launched from (Claude Code, Codex or Copilot) or of the one
-that was named for it (Pi too), **as it is installed on this system**: the user's own command, login, model and settings. It runs as the user, in
+that was named for it (Pi and OpenCode too), **as it is installed on this system**: the user's own command, login, model and settings. It runs as the user, in
 a checkout of the team's repository, and nothing of it is in a container or an image. What the team adds
 to the user's harness is given to each session when it starts and written nowhere in the user's own
 configuration (Codex, which records a directory it works in without a sandbox as a project the user
@@ -20,6 +20,7 @@ trusts, is given each worker's checkout as trusted with the rest, so that it rec
 | [claude/](claude/) | Claude Code: headless stream-json sessions behind an ACP adapter (`acp.py`), the settings a team session adds (`config.py`), what goes on beside a prompt's turn (`work.py`), and the guard that keeps workers from launching teams and, in the reduced set, skills inline (`skill_guard.py`) |
 | [codex/](codex/) | Codex: its app-server behind an ACP adapter (`acp.py`), configured with overrides on its command line (`config.py`), and what goes on beside a prompt's turn (`work.py`) |
 | [copilot/](copilot/) | Copilot: its own ACP server (`acp.py` starts it), with the team's arguments and environment (`config.py`) |
+| [opencode/](opencode/) | OpenCode's ACP server (`acp.py`) and the team's stdio server configuration (`config.py`) |
 | [pi/](pi/) | Pi: its RPC mode behind an ACP adapter (`acp.py`), what a team session adds (`config.py`), and the extension that gives the session the team's MCP servers (`team.mjs`) |
 | `acp_adapter.py` | What the Codex and Pi adapters are built on: JSON-RPC output, dispatch, the run loop and stopping a native process; and, for every harness, what a cancellation asks for and how a cancelled prompt is answered |
 | `acp_watchdog.py` | Watches Copilot's own log for failures that need the session reconnected |
@@ -167,6 +168,12 @@ it stays on the board, where the worker finds it with `board_read`.
   When they begin and are done is read from its log of the session. The role reaches it through `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`, and the
   run's model through `COPILOT_MODEL` (as `--model`, an ACP session refuses the `<provider>/<model>` names
   of the user's own providers).
+- **OpenCode** runs as `opencode acp`. The adapter adds the role and the team's servers to
+  `OPENCODE_CONFIG_CONTENT` for this process. Keep the names `board`, `mattermost` and `gitea` free in
+  your own configuration. Each server reads the current account's settings from the bridge's private
+  `mcp.json` when it starts. The bridge keeps the worker's OpenCode database across reconnects and
+  clears it at retirement. The generation archive retains the ACP traces. Preflight and skill sessions
+  receive no worker account, role or team servers. The native CLI accepts `--model provider/model`.
 - **Pi** is run as `pi --mode rpc`, with the user's configuration directory (`~/.pi/agent`): its login and
   models, its settings and its extensions. The role is part of the system prompt (`--append-system-prompt`). The
   team's MCP servers come from an extension that is loaded for the session alone (`pi/team.mjs`): it registers
@@ -194,7 +201,7 @@ itself, and `agensh start` refuses to run under `AGENSH_WORKER=1`: a worker does
 |---|---|
 | `config/mcp.json.tmpl` | Stdio Gitea, Mattermost and board servers, rendered to `<worker>/config/mcp.json` |
 | `config/mcp_allowed_tools.json` | The tools the model sees, enforced by the notice wrapper |
-| `config/mcp_deny_tools.json` | The same exclusions as the harness's own client takes them (Codex, Copilot and Pi) |
+| `config/mcp_deny_tools.json` | The same exclusions as the harness's own client takes them (Codex, Copilot, Pi and OpenCode) |
 | `config/mcp_tool_metadata.json` | Reviewed description overrides for retained tools |
 
 The servers are the ones `install.sh` installed (`gitea-mcp`, `mcp-server-mattermost`) and the board's
@@ -220,6 +227,7 @@ identity service then replaces the worker or closes its slot
 the tool asks for no answer, in the words it had in 1.5.
 
 The model sees each tool under its harness's name: `board-board_write` under Copilot,
+`board_board_write` under OpenCode and
 `mcp__board__board_write` under Claude Code, Codex and Pi (`mcp_tool_prefix` in `harness_config.py`); the
 role and every skill's text name the tools so (`${MCP_BOARD}`, `${MCP_GITEA}`, `${MCP_MATTERMOST}`).
 A wrapped server's tools declare no output schema, and its results reach the harness as text only.
