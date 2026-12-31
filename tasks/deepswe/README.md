@@ -173,6 +173,13 @@ suite's `<task>/n<N>/trial-<k>/`.
   latency and tokens per submission, and with `--prices input=..,cached_input=..,cache_write=..,output=..`
   (US dollars per million tokens) their cost. `summary.json` also has each task's accuracy, the
   attempts, and for the one-agent team **pass@k** over its trials of a task.
+- The last column and each attempt's line give the skills the run was asked for (`--skills`, and
+  `token_budget` with `--max-tokens`; `none` if there are none) and, for a file given with
+  `--skill-config`, the first eight hex digits of its SHA-256 (`unknown` if the attempt has no copy of
+  it). `mixed` marks a team size whose attempts differed in either, as when a `suite` is resumed with
+  other `--skills`. Its scores, latency and tokens still cover all its attempts. `not recorded` means
+  an attempt has no readable record; `possibly mixed` means the records do not tell whether the requests
+  differed. A skill that was asked for may not have run. Parameters (`--param`) are not compared.
 - `suite` and `all` exit with 1 when a grading ended in an error, and `all`, as `run`, when the attempt
   failed; a failed attempt of a `suite` is counted in its report and is no error of the suite.
 - `suite` leaves an attempt that is there alone, whatever became of it: to run one again, remove its

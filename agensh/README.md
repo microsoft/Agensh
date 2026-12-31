@@ -1138,6 +1138,8 @@ the team ran on. `report` prints a row for each team size and a line for each at
   is running is left alone.
 - **Accuracy** is the mean over the trials of each trial's resolved share, unknown while an attempt of a
   trial is ungraded. **pass@k**, for the one-agent team, is in `summary.json`, with each task's accuracy.
+- The report gives the [skills each attempt was asked for](../tasks/deepswe/README.md#scores). It says
+  `mixed` when attempts of one team size were asked for different skills.
 - Latency is the run's own time, from its clock's start to its end; tokens are the proxy's count of
   every model call of the team, and their cost is given when the model's prices are.
 
@@ -1252,6 +1254,7 @@ python3 -m skills check --skill-config agensh/skill/skill_pack.py --skills adapt
 git ls-files '*.py' | xargs python3 -m py_compile
 git ls-files '*.sh' bin/agensh | xargs -n1 bash -n
 git ls-files '*.js' '*.cjs' '*.mjs' | xargs -n1 node --check
+python3 -m unittest discover -s tests -p 'test_deepswe_report.py'
 (cd core/mini-router && npm ci && npm run build)
 ./install.sh --home /tmp/agensh-home --harness none && /tmp/agensh-home/bin/agensh doctor
 ```
