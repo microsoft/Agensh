@@ -434,7 +434,7 @@ class Supervisor:
         # From here on the task has begun: until its repository is filled, the same `agensh start` begins it again.
         self.task.update(provisioned=True)
         bootstrap.protect_main(self.gitea.url, admin['token'], admin['username'], spec['org'], spec['repository'],
-                               run.slots, run.tokens, spec.get('required_checks'))
+                               run.slots, run.tokens, spec.get('required_checks'), spec.get('latest_main', False))
         if spec.get('task_issue'):
             bootstrap.open_task_issue(self.gitea.url, admin['token'], spec['org'], spec['repository'],
                                       spec['task_issue'].replace('${TASK}', spec['task_id']),

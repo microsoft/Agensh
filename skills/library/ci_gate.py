@@ -7,8 +7,9 @@ as the user, and reports them as commit statuses: `pr_checks` on every open pull
 main fails, the author of the breaking merge is told first and the whole team after `team_alert_after`; until
 main passes, only fix-main PRs (titled `[fix-main] ...`) can merge, through the status
 `agensh/main-health` the skill posts on every open PR. After `lift_after` the restriction is lifted, so the
-team is not stalled. The launcher has the repository's merge rules require `required_checks`. A run does not end
-before the suite has run on the `main` its team has left.
+team is not stalled. The launcher has the repository's merge rules require `required_checks`, and with
+`require_latest_main` the latest `main` too: two pull requests can each pass their checks and break `main` together.
+A run does not end before the suite has run on the `main` its team has left.
 
 The messages are the prompts `ci_gate_broken` (to the worker whose merge broke main), `ci_gate_broken_unknown`
 (to every worker, when no worker's merge is known to have), `ci_gate_team`, `ci_gate_lifted` and `ci_gate_recovered`
@@ -129,6 +130,7 @@ def register_ci_gate(
     enabled: bool = True,
     main_checks: list[str] | tuple[str, ...] = (),
     pr_checks: list[str] | tuple[str, ...] = (),
+    require_latest_main: bool = False,
     check_timeout: float = minutes(15),
     check_every: float = 15.0,
     team_alert_after: float = float(TEAM_ALERT_AFTER),
@@ -144,6 +146,7 @@ def register_ci_gate(
     config.param('ci_gate_every', check_every, description="Seconds between looks at main, at the open PRs and at main's full suite")
     config.param('main_checks', list(main_checks), description='The full suite: commands run on main, from the top of the repository')
     config.param('pr_checks', list(pr_checks), description='Commands run on every pull request, which it needs to pass to merge')
+    config.param('require_latest_main', require_latest_main, description='Whether a pull request needs the latest main in it to merge, for pr_checks to have passed on what main becomes')
     config.param('check_timeout', check_timeout, description='Seconds each command of the checks has')
     config.param('team_alert_after', team_alert_after, description='Seconds main fails before every worker is alerted')
     config.param('lift_after', lift_after, description='Seconds main fails before the fix-main restriction is lifted')
@@ -155,7 +158,10 @@ def register_ci_gate(
     )
 
     def is_enabled(cfg: SkillConfig) -> bool:
-        return bool(cfg.get('ci_gate_enabled')) and bool(cfg.get('main_checks'))
+        enabled = bool(cfg.get('ci_gate_enabled')) and bool(cfg.get('main_checks'))
+        if enabled and cfg.get('require_latest_main') and not cfg.get('pr_checks'):
+            raise SkillError('require_latest_main needs pr_checks: without them nothing is checked on the latest main')
+        return enabled
 
     @config.worker_brief(name='ci_gate', when=is_enabled)
     def _ci_gate_brief(cfg: SkillConfig) -> str:
@@ -163,6 +169,10 @@ def register_ci_gate(
             return ', '.join(f'`{command}`' for command in cfg.get(name))
         pulls = (f'A pull request merges once its checks have passed (`{PR_CHECK}`): {listed("pr_checks")}. '
                  if cfg.get('pr_checks') else '')
+        if cfg.get('require_latest_main'):
+            pulls += ('It needs the latest `main` in it: when `main` has moved, the merge is refused (the tool may say '
+                      'only `405 Method Not Allowed`). Merge `main` into your branch and push, and the checks run again. A '
+                      'scheduled merge (`merge_when_checks_succeed`) waits for this too, and nothing tells you. ')
         return cfg.render_prompt('ci_gate_brief', dict(PULLS=pulls, MAIN=listed('main_checks')), partial=True)
 
     # ---- the checks

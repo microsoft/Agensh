@@ -173,11 +173,11 @@ def make_account(api: Api, slot: str, account: dict | None, tokens: Path) -> Non
 
 
 def protect_main(url: str, token: str, administrator: str, org: str, repository: str, slots: list[str],
-                 tokens: Path, checks: list[str] | None = None) -> None:
+                 tokens: Path, checks: list[str] | None = None, latest_main: bool = False) -> None:
     """Workers integrate through pull requests, which any coder merges; `main` itself takes pushes from the
     administrator alone. `checks` are the commit statuses a pull request needs before it merges (a skill of
-    the run reports them: the peer review's, say). No worker watches the repository: each gets the events
-    that concern it."""
+    the run reports them: the peer review's, say), and with `latest_main` it needs the latest `main` in it too. No
+    worker watches the repository: each gets the events that concern it."""
     checks = [check for check in checks or [] if check]
     api = Api(url + '/api/v1', 'token ' + token, 'Gitea')
     rule = dict(
@@ -186,7 +186,7 @@ def protect_main(url: str, token: str, administrator: str, org: str, repository:
         enable_approvals_whitelist=True, approvals_whitelist_username=[], approvals_whitelist_teams=[],
         enable_merge_whitelist=True, merge_whitelist_usernames=[], merge_whitelist_teams=[TEAM],
         dismiss_stale_approvals=False, block_on_rejected_reviews=False, block_on_official_review_requests=False,
-        block_on_outdated_branch=False, require_code_owner_review=False, enable_status_check=bool(checks),
+        block_on_outdated_branch=latest_main, require_code_owner_review=False, enable_status_check=bool(checks),
         status_check_contexts=checks)
     path = f'/repos/{org}/{repository}/branch_protections'
     if api.call('GET', path + '/main', missing=True) is None:

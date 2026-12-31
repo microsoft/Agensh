@@ -1250,6 +1250,7 @@ for pack in agensh/skill/skill_pack.py agensh/skill/repository_example.py tasks/
 done
 python3 -m skills check --skill-config agensh/skill/skill_pack.py --skills adaptive_n_agent
 git ls-files '*.py' | xargs python3 -m py_compile
+python3 -m unittest discover -b -s tests -p 'test_latest_main_checks.py'
 git ls-files '*.sh' bin/agensh | xargs -n1 bash -n
 git ls-files '*.js' '*.cjs' '*.mjs' | xargs -n1 node --check
 (cd core/mini-router && npm ci && npm run build)
