@@ -475,7 +475,7 @@ def cmd_start(args) -> int:
                           'it does not go with --no-repo')
     # The commit statuses a pull request needs before it merges: the pack's, and the peer review's and the CI
     # gate's own when the run has the skill (it reports the status; the repository is what holds a merge for it).
-    checks = list(setup.get('required_checks') or [])
+    checks, latest_main = list(setup.get('required_checks') or []), False
     if 'peer_review' in chosen.active:
         from skills.library.peer_review import REVIEW_CHECK
         if REVIEW_CHECK not in checks:
@@ -483,6 +483,7 @@ def cmd_start(args) -> int:
     if 'ci_gate' in chosen.active:
         from skills.library.ci_gate import required_checks
         checks += [check for check in required_checks(chosen.config) if check not in checks]
+        latest_main = bool(chosen.config.get('require_latest_main'))
     wake_schedule = args.wake_schedule or setup.get('wake_schedule')
     if wake_schedule:
         try:
@@ -544,7 +545,8 @@ def cmd_start(args) -> int:
         prompts=prompts,
         environment=environment, worker_environment=worker_environment, usage_url=args.usage_url,
         agent_models=setup.get('agent_models') or {},
-        required_checks=checks, task_issue=setup.get('task_issue'), workspace_from=None if workspace is None else str(workspace),
+        required_checks=checks, latest_main=latest_main, task_issue=setup.get('task_issue'),
+        workspace_from=None if workspace is None else str(workspace),
         wake_schedule=wake_schedule, stall_seconds=float(args.stall_minutes) * 60,
         idle_seconds=float(args.idle_minutes) * 60,
         preflight=not args.no_preflight, direct_calls=args.direct_calls, acp=str(socket_root(run.name)), tmp=str(temporary_root(run.name)),

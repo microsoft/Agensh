@@ -62,6 +62,8 @@ jobs:
         run: git ls-files '*.py' | xargs -r python -m py_compile
       - name: Node syntax
         run: git ls-files '*.cjs' '*.mjs' '*.js' | xargs -r -n1 node --check
+      - name: Check the rule for the latest main
+        run: python -m unittest discover -b -s tests -p 'test_latest_main_checks.py'
 
   # The skill installed as a user installs it, into an empty home.
   install:
