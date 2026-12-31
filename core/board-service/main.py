@@ -618,16 +618,17 @@ async def get_system_entries(board_id: str, after: int = 0, limit: int = 200,
                              x_internal_auth: str = Header('')) -> Dict[str, Any]:
     """The entries a board received after one, oldest first, for the harness: they trigger its skills. A note
     that was changed is one, at the time of the change; a CLAIM that was changed after its author had left
-    is nobody's, and is none."""
+    is nobody's, and is none. A change gives a note a new id; who wrote it (`thread`) and when (`written`) stay."""
     _system_auth(x_internal_auth)
     rows = STATE.store.rows(
-        "SELECT id, thread_id, type, content, detail, COALESCE(changed_at, ts_epoch) AS ts_epoch FROM board_gists "
+        "SELECT id, thread_id, type, content, detail, ts_epoch AS written, changed_by, COALESCE(changed_at, ts_epoch) AS ts_epoch FROM board_gists "
         f" WHERE board_id = ? AND id > ? AND {STANDING} "
         "   AND NOT (type = 'CLAIM' AND changed_at IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= changed_at) ORDER BY id LIMIT ?",
         (board_id, int(after), max(1, min(500, int(limit)))))
     return {'board_id': board_id, 'entries': [
         dict(id=int(row['id']), thread=row['thread_id'], type=row['type'], content=row['content'],
-             detail=row['detail'], at_ms=int(float(row['ts_epoch']) * 1000)) for row in rows]}
+             detail=row['detail'], at_ms=int(float(row['ts_epoch']) * 1000), written=float(row['written']),
+             changed_by=row['changed_by']) for row in rows]}
 
 
 @app.get("/pending/{agent}")

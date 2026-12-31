@@ -589,20 +589,26 @@ class NativeHost(Host):
                 write_json_atomic(self.finished_file, dict(record, answers=dict(record.get('answers') or {}, **{hook: more})))
 
     def reopen_workers(self) -> list[str]:
+        return self.ask_launcher('no worker was brought back', reopen=True)
+
+    def add_worker(self, kickoff: str, limit: int, once: str) -> str:
+        return self.ask_launcher('no worker was brought in', recruit=dict(limit=limit, kickoff=kickoff, once=once))[0]
+
+    def ask_launcher(self, refusal: str, **wanted) -> list[str]:
         """Asked of the launcher as `agensh add` asks it (agensh/changes.py), which answers in the request."""
         request = Path(self.config.data) / 'control/changes' / f'{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}.json'
-        write_json_atomic(request, dict(reopen=True))
+        write_json_atomic(request, wanted)
         deadline = time.monotonic() + REOPEN_SECONDS
         while time.monotonic() < deadline:
             answer = read_cursors(request) or {}
             if 'taken' in answer or 'refused' in answer:
                 request.unlink(missing_ok=True)
                 if 'refused' in answer:
-                    raise SkillError(f'no worker was brought back: {answer["refused"]}')
+                    raise SkillError(f'{refusal}: {answer["refused"]}')
                 return list(answer['taken'])
             time.sleep(0.2)
         request.unlink(missing_ok=True)
-        raise SkillError('no worker was brought back: the launcher did not answer')
+        raise SkillError(f'{refusal}: the launcher did not answer')
 
     def slot_events(self, slot: str) -> list[dict]:
         """The worker's new events, at most EVENTS_READ_LIMIT bytes of them a poll. What is not an event (a

@@ -8,6 +8,7 @@ parameter the pack declared before registering a skill keeps the pack's value.
     worker            what a worker's session begins with: its role and the kickoff; in every run
     adaptive_n_agent  every worker that retires is replaced, and one whose CLAIM largely repeats another's is
                       terminated, and nobody replaces it
+    recruit           a worker asks for a teammate on the board, and one is added to the team, up to a limit
     deadline          a landing reminder and a final one to every worker, in a run with a time limit
     publish_nudge     one question to a worker whose turn ended without a board note
     idle_watchdog     a nudge for a worker that has been idle with nothing queued
@@ -22,7 +23,7 @@ parameter the pack declared before registering a skill keeps the pack's value.
 """
 
 from . import (adaptive_n_agent, backlog_sync, ci_gate, deadline, idle_watchdog, issue_guard, peer_review,
-               progress_digest, publish_nudge, silence_watchdog, tester, token_budget, worker)
+               progress_digest, publish_nudge, recruit, silence_watchdog, tester, token_budget, worker)
 from .adaptive_n_agent import register_adaptive_n_agent
 from .backlog_sync import register_backlog_sync
 from .ci_gate import register_ci_gate
@@ -32,6 +33,7 @@ from .issue_guard import register_issue_guard
 from .peer_review import register_peer_review
 from .progress_digest import register_progress_digest
 from .publish_nudge import register_publish_nudge
+from .recruit import register_recruit
 from .silence_watchdog import register_silence_watchdog
 from .tester import register_tester
 from .token_budget import register_token_budget
@@ -40,7 +42,7 @@ from .worker import register_worker
 # Every skill by its name: its module, with `register_<name>` and its texts (`PROMPTS`).
 SKILLS = {module.__name__.rsplit('.', 1)[1]: module for module in (
     adaptive_n_agent, backlog_sync, ci_gate, deadline, idle_watchdog, issue_guard, peer_review, progress_digest,
-    publish_nudge, silence_watchdog, tester, token_budget, worker)}
+    publish_nudge, recruit, silence_watchdog, tester, token_budget, worker)}
 
 __all__ = [
     'SKILLS',
@@ -53,6 +55,7 @@ __all__ = [
     'register_peer_review',
     'register_progress_digest',
     'register_publish_nudge',
+    'register_recruit',
     'register_silence_watchdog',
     'register_tester',
     'register_token_budget',

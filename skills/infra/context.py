@@ -288,6 +288,14 @@ class SkillContext:
         new ones (as `agensh add` adds them), who go on from `main` and the board. Returns their names."""
         return self._runtime.host.reopen_workers()
 
+    def add_worker(self, kickoff: str, *, limit: int, once: str) -> str:
+        """Add one worker to the team, as `agensh add` does, before the run's last 15 minutes and while it has fewer than
+        `limit`. The message its session begins with ends with `kickoff`. `once` names what it is for: asked for the
+        same again, by a skill that was stopped before it had the answer, the launcher adds no other. Returns its name;
+        raises SkillError, which says why, when it is not added. The board says it when one that was added cannot be
+        started."""
+        return self._runtime.host.add_worker(str(kickoff), limit, once)
+
     def repo_head(self) -> str:
         return self._runtime.host.head()
 
@@ -362,8 +370,9 @@ class SkillContext:
     def board_entries(self, *, after: int | None = None, limit: int | None = None) -> list[dict[str, Any]]:
         """Read board entries: the board's current view (the entries it retains, with CLAIM expirations; its
         newest `limit` when one is given), or with `after` the next ones of its whole history after that id,
-        each with its `id` (0 for all of it; at most `limit`, 500 by default). Raises SkillError when the board
-        does not answer."""
+        each with its `id` (0 for all of it; at most `limit`, 500 by default). A change gives a note a new id there:
+        who wrote it and when (`thread`, `written`) stay, and `changed_by` is who changed it last. Raises SkillError
+        when the board does not answer."""
         return self._runtime.host.read_board_entries(after=after, limit=limit)
 
     def request_stop(self, mode: str = 'finalize', reason: str = '', finished: bool = False) -> dict[str, Any]:
