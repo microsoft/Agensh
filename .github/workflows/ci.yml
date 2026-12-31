@@ -60,6 +60,8 @@ jobs:
           sh -n bin/agensh
       - name: Python syntax
         run: git ls-files '*.py' | xargs -r python -m py_compile
+      - name: Check the DeepSWE report
+        run: python -m unittest discover -s tests -p 'test_deepswe_report.py'
       - name: Node syntax
         run: git ls-files '*.cjs' '*.mjs' '*.js' | xargs -r -n1 node --check
 

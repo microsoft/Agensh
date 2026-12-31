@@ -12,7 +12,8 @@ failed is an error, not a zero, and what it had merged is no result even when it
 size the report gives the resolved attempts over the graded ones, the accuracy (the mean over the trials of
 each trial's resolved share; unknown while an attempt of a trial is ungraded), the mean latency and the
 tokens per submission, with their cost when the model's prices are given. pass@k is reported for the
-one-agent team, over its trials of each task.
+one-agent team, over its trials of each task. The report notes when attempts of one team size were asked
+for different skills, not which skills ran.
 
     report.py <out> [--prices input=5,cached_input=0.5,cache_write=6.25,output=25]     (US dollars per million tokens)
 """
@@ -22,6 +23,8 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import datetime
+import hashlib
+import itertools
 import json
 import math
 from pathlib import Path
@@ -96,14 +99,50 @@ def row(directory: Path, root: Path, prices: dict[str, float] | None) -> dict:
     if type(reward) not in (int, float) or reward not in (0, 1):
         reward = None
     usage = attempt.get('usage') or {}
+    run = read(directory / 'run.json')
+    skills = run.get('skills')
+    requested = None
+    if isinstance(skills, list) and all(isinstance(value, str) for value in skills):
+        names = {name for value in skills for name in value.replace(',', ' ').split()}
+        if run.get('max_tokens'):
+            names.add('token_budget')
+        requested = sorted(names)
+    config = None
+    if run.get('skill_config'):
+        # The file can enable skills even when --skills named none.
+        try:
+            config = hashlib.sha256((directory / 'skill_config.py').read_bytes()).hexdigest()[:8]
+        except OSError:
+            config = 'unknown'
     return dict(task=attempt.get('task'), workers=attempt.get('workers'), trial=attempt.get('trial') or 1,
                 state=state, evaluation=evaluation.get('status', 'pending'), reward=reward,
+                requested_skills=requested, skill_config=config,
                 latency_seconds=seconds_between(attempt.get('started'), attempt.get('ended')),
                 input_tokens=usage.get('input_tokens'), output_tokens=usage.get('output_tokens'),
                 calls=usage.get('calls'), failed_calls=usage.get('failed'), reason=attempt.get('reason'),
                 cost_usd=cost(with_writes(usage, directory), prices) if prices else None,
                 partial_submission=bool(attempt.get('partial_submission')),
                 directory=str(directory.relative_to(root)) if directory != root else '.')
+
+
+def skill_names(item: dict) -> str:
+    """The skills an attempt was asked for, not necessarily the ones that ran."""
+    names = item['requested_skills']
+    if names is None:
+        return 'not recorded'
+    if item['skill_config']:
+        names = [*names, f'skill_config.py@{item["skill_config"]}']
+    return ', '.join(names) or 'none'
+
+
+def skills_differ(left: dict, right: dict) -> bool | None:
+    """Whether two attempts asked for different skills, or None when the records cannot tell."""
+    if left['requested_skills'] is None or right['requested_skills'] is None:
+        return None
+    first, second = left['skill_config'], right['skill_config']
+    if left['requested_skills'] != right['requested_skills'] or (first is None) != (second is None):
+        return True
+    return None if 'unknown' in (first, second) else first != second
 
 
 def mean_known(values):
@@ -124,11 +163,21 @@ def summarize(root: Path, prices: dict[str, float] | None = None) -> dict:
     for count in sorted({item['workers'] for item in rows if isinstance(item['workers'], int)}):
         condition = [item for item in rows if item['workers'] == count]
         trials, by_task = defaultdict(list), defaultdict(list)
+        skills = defaultdict(int)
         for item in condition:
+            skills[skill_names(item)] += 1
             trials[item['trial']].append(item)
             by_task.setdefault(item['task'], [])
             if item['reward'] is not None:
                 by_task[item['task']].append(item['reward'])
+        mixed = False
+        for left, right in itertools.combinations(condition, 2):
+            different = skills_differ(left, right)
+            if different:
+                mixed = True
+                break
+            if different is None:
+                mixed = None
         repeats = [dict(trial=index, accuracy=mean_known([item['reward'] for item in group]),
                         latency_seconds=mean_known([item['latency_seconds'] for item in group]),
                         input_tokens=mean_known([item['input_tokens'] for item in group]),
@@ -137,6 +186,7 @@ def summarize(root: Path, prices: dict[str, float] | None = None) -> dict:
                    for index, group in sorted(trials.items())]
         conditions.append(dict(
             workers=count, attempts=len(condition),
+            skill_selections=dict(sorted(skills.items())), mixed_skills=mixed,
             graded=sum(item['reward'] is not None for item in condition),
             ungraded=sum(item['reward'] is None and item['state'] == 'exported' for item in condition),
             failed=sum(item['state'] != 'exported' for item in condition),
@@ -162,8 +212,8 @@ def markdown(summary: dict) -> str:
     """One row for each team size, then the attempts."""
     priced = bool(summary.get('prices'))
     lines = ['| Agents | Resolved / graded | Ungraded | Failed | Accuracy (%) | Latency (min) | Input tokens (M) '
-             '| Output tokens (M) |' + (' Cost / submission |' if priced else ''),
-             '|---:|---:|---:|---:|---:|---:|---:|---:|' + ('---:|' if priced else '')]
+             '| Output tokens (M) |' + (' Cost / submission |' if priced else '') + ' Requested skills |',
+             '|---:|---:|---:|---:|---:|---:|---:|---:|' + ('---:|' if priced else '') + ':---|']
     for condition in summary['conditions']:
         repeats = condition['repeats']
         cells = [str(condition['workers']), f'{condition["resolved"]} / {condition["graded"]}',
@@ -174,6 +224,12 @@ def markdown(summary: dict) -> str:
                  spread([repeat['output_tokens'] for repeat in repeats], 1e-6, digits=3)]
         if priced:
             cells.append(spread([repeat['cost_usd'] for repeat in repeats], prefix='$'))
+        skills = condition['skill_selections']
+        if condition['mixed_skills'] is False:
+            cells.append(next(iter(skills)))
+        else:
+            prefix = 'mixed: ' if condition['mixed_skills'] else 'possibly mixed: '
+            cells.append(prefix + '; '.join(f'{names} ({count})' for names, count in skills.items()))
         lines.append('| ' + ' | '.join(cells) + ' |')
     lines.append('')
     for item in summary['attempts']:
@@ -188,8 +244,8 @@ def markdown(summary: dict) -> str:
         # the team worked less than its time.
         refused = (f'; {item["failed_calls"]} of {item["calls"]} model calls failed'
                    if item.get('failed_calls') and item.get('calls') else '')
-        lines.append(f'- {item["task"]}, {item["workers"]} agent(s), trial {item["trial"]}: {outcome}{refused} '
-                     f'[{item["directory"]}]')
+        lines.append(f'- {item["task"]}, {item["workers"]} agent(s), trial {item["trial"]}: {outcome}{refused}'
+                     f'; requested skills: {skill_names(item)} [{item["directory"]}]')
     return '\n'.join(lines) + '\n'
 
 
