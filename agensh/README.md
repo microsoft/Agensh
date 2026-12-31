@@ -548,6 +548,12 @@ requests and commits keep its name.
 `~/.agensh/config.json`). A team that works is given more workers with `agensh add`, and loses one with
 `agensh remove` ([2.3](#23-the-agensh-command)).
 
+With `--skills recruit --param recruit_max_workers=<n>` the workers can have the team grow (experimental): one that
+finds work nobody is on asks for a teammate with a note on the board that begins with `RECRUIT:`, and one more
+worker starts, whose kickoff points to that note. That goes on while there are fewer than `<n>` workers, and not in the last 15
+minutes of a run with a time limit; when nobody comes, the board says so. Each one uses tokens as the others do.
+In a run without the skill a worker cannot add one.
+
 Only the **worker skill** is on: the workers' role and the kickoff. The other skills are
 turned on by name ([skills/README.md](../skills/README.md)):
 
@@ -555,10 +561,11 @@ turned on by name ([skills/README.md](../skills/README.md)):
 agensh start --harness claude --task api-limits --request-file request.md --hours 4 --skills deadline
 agensh start ... --skills peer_review --param 'review_paths=["src/core/**"]'
 agensh start ... --skills ci_gate,tester --param 'main_checks=["make test"]'
+agensh start ... --skills recruit --param recruit_max_workers=8
 ```
 
 A skill that is named for a run and would do nothing in it is refused at the start (`deadline` in a run
-without a time limit, a skill the pack leaves off, one whose parameters turn every hook of it off).
+without a time limit, `recruit` without its limit, a skill the pack leaves off, one whose parameters turn every hook of it off).
 
 A run's skills are its pack's own and the ones `--skills` names, without the ones the pack leaves off.
 A pack's own are the ones its setup names (`config.setup(skills=[...])`; the skill's pack names none);
@@ -1188,7 +1195,7 @@ holds what the workers said and did; look through an attempt's directory before 
   that was stopped from outside, is no result on DeepSWE; on ProgramBench one that failed is none, and
   one that was stopped leaves its `main`.
 - **Reminders and nudges.** None, in the skill's own pack and in the benchmarks': `deadline` (reminders at T-15m and T-5m),
-  `idle_watchdog`, `publish_nudge`, `silence_watchdog`, `token_budget`, `adaptive_n_agent` and `tester` are off unless a run
+  `idle_watchdog`, `publish_nudge`, `silence_watchdog`, `token_budget`, `adaptive_n_agent`, `recruit` and `tester` are off unless a run
   names them.
 - **Isolation on a benchmark.** On ProgramBench and DeepSWE the team's container is on an internal Docker network with the model
   proxy and nothing else; it has no route to the Internet, and the workers have no web tools. (On Terminal-Bench it has the
@@ -1248,6 +1255,8 @@ Before sending a change, run the checks CI runs, and an installation into a home
 for pack in agensh/skill/skill_pack.py agensh/skill/repository_example.py tasks/*/skill_pack.py; do
   python3 -m skills check --skill-config "$pack"
 done
+python3 -m skills check --skill-config agensh/skill/skill_pack.py --skills recruit --params recruit_max_workers=8
+python3 -m unittest discover -s tests -p 'test_recruit.py'
 python3 -m skills check --skill-config agensh/skill/skill_pack.py --skills adaptive_n_agent
 git ls-files '*.py' | xargs python3 -m py_compile
 git ls-files '*.sh' bin/agensh | xargs -n1 bash -n

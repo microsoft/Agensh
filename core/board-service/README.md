@@ -140,7 +140,7 @@ The `/system/` endpoints are the harness's, for its
 | `POST /system/board/{board}/release` | A worker that cannot go on and has not retired (`agensh/team.py`): nobody is on what it claimed |
 | `GET /system/queue/{agent}` | How many events are still to be delivered to the worker's current account: a worker with none, and no turn running, is idle |
 | `GET /system/board/{board}/newest?thread=` | The number of the newest note a worker has on the board: whether a turn left one. A change or a deletion is one of who made it |
-| `GET /system/board/{board}/entries?after=` | The entries the board received after one, oldest first: they trigger skills (`on board.entry`). A changed note is one again; a deleted one is none |
+| `GET /system/board/{board}/entries?after=` | The entries the board received after one, oldest first: they trigger skills (`on board.entry`). A changed note is one again, with a new `id`: who wrote it (`thread`) and when (`written`) stay, and `changed_by` is who changed it last. A deleted one is none |
 
 `AGENSH_DB_PATH` (the task's database) is required. The launcher (`agensh/team.py`)
 supplies `BOARD_MEMBERS_JSON`, a port that was free when the run began

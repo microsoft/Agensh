@@ -1,6 +1,6 @@
 """Agensh organization skills: the task-agnostic infrastructure (skills/infra/: the configuration API, the
 runtime and its hosts) and the skills built on it (skills/library/, one per file with its own texts: the
-worker's role, kickoff and finish question, the adaptive team size, deadline reminders, publish nudge,
+worker's role, kickoff and finish question, the adaptive team size, recruiting, deadline reminders, publish nudge,
 watchdogs, backlog sync, token budget, progress digest, peer review, CI gate, issue guard, tester) that a
 skill pack uses (agensh/skill/skill_pack.py, tasks/<task>/skill_pack.py)."""
 
@@ -33,6 +33,7 @@ from .library import (
     register_peer_review,
     register_progress_digest,
     register_publish_nudge,
+    register_recruit,
     register_silence_watchdog,
     register_tester,
     register_token_budget,
@@ -72,6 +73,7 @@ __all__ = [
     'register_peer_review',
     'register_progress_digest',
     'register_publish_nudge',
+    'register_recruit',
     'register_silence_watchdog',
     'register_tester',
     'register_token_budget',

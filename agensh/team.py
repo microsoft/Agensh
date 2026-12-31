@@ -128,8 +128,10 @@ def clear_run_tables(database) -> None:
 class Slot:
     """One worker of the team: its bridge and its router."""
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, kickoff: str = ''):
         self.name = name
+        # What the kickoff of its first worker ends with, after the run's own: what it was brought in for (changes.py, recruit).
+        self.kickoff = kickoff
         self.bridge: Service | None = None
         self.router: Service | None = None
         self.woken = False
@@ -413,7 +415,8 @@ class Team:
                 api = self.chat_api()
                 channel = api.call('POST', '/channels/direct', [self.chat_ids['administrator_id'],
                                                                 identity['mattermost_id']])
-                api.call('POST', '/posts', dict(channel_id=channel['id'], message=self.kickoff(),
+                message = f'{self.kickoff()}\n\n{slot.kickoff}'.rstrip('\n')
+                api.call('POST', '/posts', dict(channel_id=channel['id'], message=message,
                                                 # Not the user's own message, whose account this is (core/mini-router).
                                                 props=dict(agensh_run=True)))
                 return

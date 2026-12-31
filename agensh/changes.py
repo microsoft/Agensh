@@ -9,6 +9,9 @@ How far it is with them is in status.json.
              with the run's services (Team.enroll), and is woken as the others were, one after another
     reopen   a skill asks for it (the testers, whose cases fail on a `main` that workers have left): as many are added as
              have retired with nothing left to do, before the run's last 15 minutes
+    recruit  a skill asks for it (skills/library/recruit.py, for a worker that wants a teammate): one is added, before the
+             run's last 15 minutes and while there are fewer than `limit`; its kickoff ends with the skill's `kickoff`. For
+             the same `once` (from skills that were started again before they had the answer) no other is added
     remove   the worker's processes are stopped, whatever it does, and its account is retired without a
              replacement; a RETIRE on the board says so, with what it had not merged and where that is
 """
@@ -50,6 +53,7 @@ class Changes:
         self.adding: threading.Thread | None = None
         self.removing: list[threading.Thread] = []
         self.unsaid: dict[Path, dict] = {}      # answers that could not be written yet
+        self.recruited: dict[str, list[str]] = {}       # who was added for what a skill asked for (`once`)
 
     @property
     def team(self):
@@ -76,6 +80,7 @@ class Changes:
             if answer is None:
                 try:
                     taken = (self.add(request['number']) if 'number' in request else self.reopen() if 'reopen' in request
+                             else self.recruit(**request['recruit']) if 'recruit' in request
                              else self.remove(request['workers']))
                     answer = dict(taken=taken)
                 except (Failure, OSError) as error:
@@ -92,7 +97,7 @@ class Changes:
             workers=self.team.size(), last_worker=len(self.team.slots))), 0o644)
 
     # ---- add
-    def add(self, number: int) -> list[str]:
+    def add(self, number: int, kickoff: str = '') -> list[str]:
         run, team, before = self.run, self.team, self.run.slots
         if len(before) + number > WORKERS_LIMIT:
             raise Failure(f'a run has at most {WORKERS_LIMIT} workers, those that have left among them')
@@ -100,7 +105,7 @@ class Changes:
         # On record before anything is made: the end of the run closes their accounts, whoever ends it.
         run.spec['slots'] = [*before, *names]
         write_json(run.spec_file, run.spec)
-        slots = {name: Slot(name) for name in names}
+        slots = {name: Slot(name, kickoff) for name in names}
         team.slots = {**team.slots, **slots}
         self.record_size()
         log(f'adding {", ".join(names)}')
@@ -114,12 +119,28 @@ class Changes:
     def reopen(self) -> list[str]:
         left = [slot for slot in self.team.slots.values()
                 if slot.closed and slot.reason in ('no_more_work', 'quick_retirement') and not slot.followed]
-        run_control = load_module('agensh_run_control', CORE / 'common/run_control.py')
-        if not left or not run_control.refresh_allowed(self.run.clock_file):
+        if not left or not self.in_time():
             return []
         for slot in left:
             slot.followed = True
         return self.add(len(left))
+
+    def recruit(self, limit: int, kickoff: str, once: str) -> list[str]:
+        if once in self.recruited:
+            return self.recruited[once]
+        if self.run.stop_file.exists():
+            raise Failure('the run is ending')
+        there = sum(not slot.closed for slot in self.team.slots.values())
+        if there >= limit:
+            raise Failure(f'the team is full ({there} of {limit} workers)')
+        if not self.in_time():
+            raise Failure('the run is in its last 15 minutes')
+        self.recruited[once] = self.add(1, kickoff)
+        return self.recruited[once]
+
+    def in_time(self) -> bool:
+        """Whether a skill may still have workers added: not in the last 15 minutes of a run with a time limit."""
+        return load_module('agensh_run_control', CORE / 'common/run_control.py').refresh_allowed(self.run.clock_file)
 
     def wake_added(self) -> None:
         """Start the workers that wait for it, after those of the run's start and as far apart as those."""
@@ -139,6 +160,8 @@ class Changes:
                 continue
             last = time.monotonic()
             try:
+                if slot.kickoff and not self.in_time():     # those that a skill asked for may have waited for others
+                    raise Failure('the run is in its last 15 minutes')
                 self.team.enroll(slot)
                 self.team.wake(slot, stopping)
             except Exception as error:
@@ -153,6 +176,13 @@ class Changes:
                 self.team.close(slot, 'not_started')
                 if slot.name in self.team.members:
                     self.team.close_account(slot, 'not_started')
+                if slot.kickoff:        # who asked for it waits for it (`agensh add` tells the user itself)
+                    status, answer, _ = http('POST', f'{self.team.board_url}/board/{BOARD}/note', dict(
+                        thread_id='harness', type='FACT', detail=slot.kickoff,
+                        content=f'{slot.name} could not be started. The work it was to do is open to anyone.'),
+                        {'X-Internal-Auth': self.team.secret}, 30)
+                    if status != 200 or not isinstance(answer, dict) or answer.get('status') != 'admitted':
+                        log(f'the board does not say so (HTTP {status}): {str(answer)[:200]}')
             supervisor.heartbeat_soon()
 
     # ---- remove

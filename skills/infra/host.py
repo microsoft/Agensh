@@ -295,6 +295,11 @@ class Host:
         """Bring back the workers that left with nothing to do: as many new ones, whose names are returned."""
         raise NotImplementedError
 
+    def add_worker(self, kickoff: str, limit: int, once: str) -> str:
+        """Add a worker, whose kickoff ends with `kickoff`, to a team that has fewer than `limit`, one for each `once`;
+        returns its name."""
+        raise NotImplementedError
+
     def answer_finished(self, number: int, hook: str, more: bool) -> None:
         """A hook of `team.finished` has run: whether it gave the team more to do."""
 

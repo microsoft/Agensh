@@ -21,6 +21,8 @@ jobs:
         run: |
           python -m skills check --skill-config agensh/skill/skill_pack.py
           python -m skills check --skill-config agensh/skill/skill_pack.py --skills adaptive_n_agent
+          python -m skills check --skill-config agensh/skill/skill_pack.py --skills recruit --params recruit_max_workers=8
+          python -m unittest discover -s tests -p 'test_recruit.py'
           python -m skills check --skill-config agensh/skill/repository_example.py
           python -m skills check --skill-config tasks/programbench/skill_pack.py
           python -m skills check --skill-config tasks/deepswe/skill_pack.py

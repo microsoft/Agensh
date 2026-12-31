@@ -855,8 +855,9 @@ class Supervisor:
             team.tend(slot)
         answers = self.answers()        # before the changes: what a hook asked for came before its answer
         self.changes.take()
-        woken = [slot for slot in team.slots.values() if slot.woken]
+        # In this order: a worker whose wake ends in between is among them.
         settled = self.ramp_done.is_set() and not self.changes.under_way()
+        woken = [slot for slot in team.slots.values() if slot.woken]
         outcome = None
         if closed:
             outcome = stop_outcome(request)

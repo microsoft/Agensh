@@ -4,6 +4,7 @@ Only the worker skill is on: every worker's session begins with its role and the
 user's request (skills/library/worker.py). The other skills of the library are here to be asked for by name
 (`agensh start --skills deadline,...`):
 
+    recruit           a worker asks for a teammate on the board, and one is added, up to `recruit_max_workers`
     deadline          a reminder to every worker as a run with a time limit (--hours) nears its end
     publish_nudge     one question to a worker whose turn ended without a board note
     silence_watchdog  an interrupt and a notice for a turn that has been silent too long
@@ -30,8 +31,8 @@ from pathlib import Path
 from skills.infra.config import SkillConfig
 from skills.library import (register_adaptive_n_agent, register_backlog_sync, register_ci_gate, register_deadline,
                             register_idle_watchdog, register_issue_guard, register_peer_review,
-                            register_progress_digest, register_publish_nudge, register_silence_watchdog,
-                            register_tester, register_token_budget, register_worker)
+                            register_progress_digest, register_publish_nudge, register_recruit,
+                            register_silence_watchdog, register_tester, register_token_budget, register_worker)
 
 config = SkillConfig('agensh', prompt_dirs=[Path(__file__).resolve().parent / 'prompts'])
 # The worker skill is in every run; nothing else is, unless the launcher is told so. A worker is the user's own
@@ -43,6 +44,7 @@ register_worker(config)
 # What a user's task requires is in the request: the role's place for a task's standing requirements is empty.
 config.prompt('worker/requirements', '')
 register_adaptive_n_agent(config, enabled=False)        # experimental: skills/README.md
+register_recruit(config, enabled=False)                 # experimental: skills/README.md
 register_deadline(config, enabled=False)
 register_publish_nudge(config, enabled=False)
 register_silence_watchdog(config, enabled=False)
