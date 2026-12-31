@@ -232,6 +232,13 @@ agensh doctor
    checkout of the team's repository, a bridge that runs the harness in it, a router, and the request as
    a direct message, which is its kickoff.
 
+When 24 workers are still waiting for their first ACP prompt, the launcher pauses before waking another
+worker, including one added during the run. A worker stops counting when its first prompt begins, when
+its slot closes, or after 150 seconds so a stalled startup cannot block the team indefinitely. Workers
+already at work can continue together. For runs with more than 24 slots, the launcher gives each router
+120 seconds per ACP setup attempt by default (60 seconds for smaller teams). Use
+`--env ACP_INIT_TIMEOUT_MS=90000` to set an explicit per-attempt deadline in milliseconds.
+
 It then prints where the team is to be seen: Gitea, and the run's Mattermost, each asked whether it
 answers, with a link that opens its sign-in page with your account, the administrator's, filled in: press
 the button (`agensh status` prints the same while the run goes on). Called from a harness, where you do not see what a

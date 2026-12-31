@@ -135,6 +135,7 @@ class Changes:
                 slot = self.waiting.popleft()
             if last is not None:
                 stopping.wait(max(0.0, supervisor.stagger(last - began) - (time.monotonic() - last)))
+            supervisor.wait_for_startup(slot)
             if slot.closed or stopping.is_set():
                 continue
             last = time.monotonic()

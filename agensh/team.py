@@ -37,6 +37,12 @@ RESTART_DELAYS = (1, 2, 5, 10, 20, 30)
 RESTART_LIMIT = 10
 # A process that stayed up this long before failing counts as having worked: its failures start at none again.
 SETTLED_SECONDS = 120
+# Limit the backlog before the first ACP prompt, not the number of workers that can be at work.
+STARTING_WORKERS = 24
+# A large team's first connection can include a checkout and the harness setup (itself allowed 120s).
+LARGE_TEAM_SETUP_SECONDS = 120
+# How long the first chat catch-up may wait before the router gets its kickoff.
+CATCHUP_SECONDS = 30
 # How Node is started for a worker's router (the skill's own Node, 24: install.py).
 ROUTER_NODE_OPTIONS = ('--use-system-ca', '--use-env-proxy')
 
@@ -133,6 +139,7 @@ class Slot:
         self.bridge: Service | None = None
         self.router: Service | None = None
         self.woken = False
+        self.woken_at = 0.0
         self.closed = False
         self.reason: str | None = None
         # Of one that was added while the team worked: why it could not be started. Of one the user removed: what
@@ -337,7 +344,11 @@ class Team:
     def router_environment(self, slot: str) -> dict[str, str]:
         run = self.run
         # (The user's options for Node may be for another release: one that this Node does not know keeps it from starting.)
-        return dict({name: value for name, value in self.environment.items() if name != 'NODE_OPTIONS'},
+        env = {name: value for name, value in self.environment.items() if name != 'NODE_OPTIONS'}
+        workers = len(run.slots)
+        if workers > STARTING_WORKERS:
+            env.setdefault('ACP_INIT_TIMEOUT_MS', str(LARGE_TEAM_SETUP_SECONDS * 1000))
+        return dict(env,
                     AGENT_NAME=slot, GITEA_HOST=self.gitea.url, AGENSH_DB_PATH=str(run.task.database),
                     SECRET_SERVICE_URL=self.identity_url, SECRET_SERVICE_INTERNAL_AUTH=self.secret,
                     ACP_SOCKET_PATH=str(run.acp / slot / 'agent.sock'), AGENT_WORKSPACE=str(run.work / slot),
@@ -345,7 +356,7 @@ class Team:
                     KICKOFF_SENDER=CHAT_ADMIN, MATTERMOST_HOST=self.chat.url,
                     # A large team's routers do not all read at once what they missed: a quarter of a second for
                     # each worker, up to the usual 30.
-                    MATTERMOST_CATCHUP_STAGGER_MS=str(min(30000, 250 * len(run.slots))),
+                    MATTERMOST_CATCHUP_STAGGER_MS=str(min(CATCHUP_SECONDS * 1000, 250 * workers)),
                     # The chat is this run's: a worker that is woken late reads what was written to it from the start on.
                     MATTERMOST_CATCHUP_LOOKBACK_MS=str(max(0, now_ms() - run.spec['created_ms']) + 60_000),
                     BOARD_SERVICE_URL=self.board_url, BOARD_IDS=BOARD, BOARD_TOKEN=self.board_token,
@@ -440,6 +451,7 @@ class Team:
                 raise Failure(f'{slot.name} is not woken: it is closed, or the run is ending')
             self.start_router(slot)
             self.send_kickoff(slot, stopping)
+            slot.woken_at = time.monotonic()
             slot.woken = True
         log(f'{slot.name} woken')
 
