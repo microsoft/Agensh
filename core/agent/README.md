@@ -6,7 +6,7 @@ and the MCP servers its sessions get. The router supplies events over ACP; the w
 [the report](../../agensh.pdf).
 
 A worker is a session of the harness the team was launched from (Claude Code, Codex or Copilot) or of the one
-that was named for it (Pi too), **as it is installed on this system**: the user's own command, login, model and settings. It runs as the user, in
+that was named for it (Pi and Antigravity CLI too), **as it is installed on this system**: the user's own command, login, model and settings. It runs as the user, in
 a checkout of the team's repository, and nothing of it is in a container or an image. What the team adds
 to the user's harness is given to each session when it starts and written nowhere in the user's own
 configuration (Codex, which records a directory it works in without a sandbox as a project the user
@@ -21,7 +21,8 @@ trusts, is given each worker's checkout as trusted with the rest, so that it rec
 | [codex/](codex/) | Codex: its app-server behind an ACP adapter (`acp.py`), configured with overrides on its command line (`config.py`), and what goes on beside a prompt's turn (`work.py`) |
 | [copilot/](copilot/) | Copilot: its own ACP server (`acp.py` starts it), with the team's arguments and environment (`config.py`) |
 | [pi/](pi/) | Pi: its RPC mode behind an ACP adapter (`acp.py`), what a team session adds (`config.py`), and the extension that gives the session the team's MCP servers (`team.mjs`) |
-| `acp_adapter.py` | What the Codex and Pi adapters are built on: JSON-RPC output, dispatch, the run loop and stopping a native process; and, for every harness, what a cancellation asks for and how a cancelled prompt is answered |
+| [agy/](agy/) | Antigravity CLI: its own ACP server (`agy acp`) behind an adapter (`acp.py`) that gives each session the team's role, MCP servers and model, and the team's MCP servers in ACP's form (`config.py`) |
+| `acp_adapter.py` | What the Codex, Pi and agy adapters are built on: JSON-RPC output, dispatch, the run loop and stopping a native process; and, for every harness, what a cancellation asks for and how a cancelled prompt is answered |
 | `acp_watchdog.py` | Watches Copilot's own log for failures that need the session reconnected |
 | `acp_events.py` | Reports a worker's sessions, turns and tool calls for [the skills](../../skills/README.md), and reads a skill's request to end a running turn |
 | `usage_record.py` | A generation's token use as its harness says it, kept in the generation's archive (`usage.json`) for the launcher's bar: Claude Code's calls as they stream and its totals, Codex's totals, Pi's calls, and Copilot's calls from its own log of the session, with what it says a turn used |
@@ -110,13 +111,13 @@ follows ends the turn. The answer to a cancelled prompt says whether it is in th
 (`_meta`: `agensh.kept`; of Copilot this is read from its log of the session): one that is not, the router
 gives again. What becomes of what was under way:
 
-| | Claude Code 2.1.312 | Codex 0.180 | Copilot 1.0.129 | Pi 1.11.0 |
-|---|---|---|---|---|
-| a command the turn waited for | ended | goes on; Codex tells the worker, with its id | ended | ended |
-| a command in the background | goes on | goes on | goes on | Pi has none |
-| a sub-agent the turn waited for | ended | goes on | goes on | Pi has none |
-| a sub-agent in the background | goes on | goes on | goes on | Pi has none |
-| a call of an MCP tool | given up; the server is told | given up; the server is told | given up; the server is told | given up; the server is told |
+| | Claude Code 2.1.312 | Codex 0.180 | Copilot 1.0.129 | Pi 1.11.0 | agy 1.6.7 |
+|---|---|---|---|---|---|
+| a command the turn waited for | ended | goes on; Codex tells the worker, with its id | ended | ended | ended |
+| a command in the background | goes on | goes on | goes on | Pi has none | ended |
+| a sub-agent the turn waited for | ended | goes on | goes on | Pi has none | ended |
+| a sub-agent in the background | goes on | goes on | goes on | Pi has none | ended |
+| a call of an MCP tool | given up; the server is told | given up; the server is told | given up; the server is told | given up; the server is told | given up; the server is told |
 
 A Claude Code that cannot end a turn for a message and say when it begins on it (the capabilities
 `interrupt_send_now_v1` and `msg_lifecycle_v1`) is interrupted, sub-agents and all. A harness that has not turned
@@ -180,6 +181,15 @@ it stays on the board, where the worker finds it with `board_read`.
   leaves out the tools of extensions with `web` in their name). Its context window, output limit and
   compaction are its own settings: a run cannot name them (a benchmark's entry point writes them into Pi's files
   in the container, `tasks/common/entry.py`).
+- **agy** (Antigravity CLI) is run as `agy acp --dangerously-skip-permissions`, with the user's `~/.gemini`: its
+  login, settings, rules and hooks. It takes the rest with the requests that open a session, which the router sends
+  without them: the adapter adds the role (`_meta`: `antigravity.systemPrompt.append`) and the team's MCP servers, with
+  every tool declared to the model (`eagerMcpServers`), and sets the model and the thinking level before the router
+  has its answer, for a loaded session as well, which begins with the user's default again. agy says a turn's
+  token use so far after every model call; the adapter adds the turns up. A server of the user's that is named as
+  one of the team's has the team's renamed: `agensh start` refuses that. What a sub-agent does, and the
+  tokens it uses, are not in what agy says, and it keeps a turn open until the commands and the sub-agents that the
+  worker left running are done.
 
 A run may name a model and a reasoning effort for its workers (`agensh start --model/--effort`); what it
 does not name is as in the harness session that starts the team, which `harness_config.py` reads from the
@@ -205,8 +215,8 @@ for; an answer of the board that does not come, or is cut off, is no answer, and
 passed on without it. Copilot shows its model only the beginning of a result of more than about 20 KB: behind such a one
 nothing is put, and what does not fit waits for the next. A sub-agent of the worker calls the same servers: its results get nothing of this,
 which waits for the worker's own next call or turn, and its `retire` is refused. Whose a call is, the
-request says (Codex) or the bridge, which keeps it in `callers.json` beside its socket
-(`MCP_CALLERS_FILE`, only for a worker that has its harness's own tools, and for Codex). The wrapper also refuses a
+request says (Codex, agy) or the bridge, which keeps it in `callers.json` beside its socket
+(`MCP_CALLERS_FILE`, only for a worker that has its harness's own tools, and for Codex and agy). The wrapper also refuses a
 message that would reach a retired account: a direct message to one, and a
 post in any channel that mentions one (`Account @name is retired. Try to address the issue yourself`;
 the same post without the `@` goes through); where they interrupt (`DIRECT_MESSAGES`), a worker ID passes as long
@@ -220,7 +230,7 @@ identity service then replaces the worker or closes its slot
 the tool asks for no answer, in the words it had in 1.5.
 
 The model sees each tool under its harness's name: `board-board_write` under Copilot,
-`mcp__board__board_write` under Claude Code, Codex and Pi (`mcp_tool_prefix` in `harness_config.py`); the
+`mcp__board__board_write` under Claude Code, Codex and Pi, `mcp_board_board_write` under agy (`mcp_tool_prefix` in `harness_config.py`); the
 role and every skill's text name the tools so (`${MCP_BOARD}`, `${MCP_GITEA}`, `${MCP_MATTERMOST}`).
 A wrapped server's tools declare no output schema, and its results reach the harness as text only.
 

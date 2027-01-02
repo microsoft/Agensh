@@ -45,9 +45,10 @@ from .run import (DONE, ENDED, FINISHING, REPOSITORY, RESERVED, RUNNING, STARTIN
 from .util import (OWN_PYTHON, RUN_TAG, Failure, git_problem, git_version, http, kill_tagged, load_module, now_ms, read_json,
                    run as run_command, stamp, write_json, write_text)
 
-# What the workers can run: the harnesses the skill is for, and Pi.
-HARNESSES = ('claude', 'codex', 'copilot', 'pi')
-HARNESS_NAMES = {'claude': 'Claude Code', 'codex': 'Codex', 'copilot': 'Copilot', 'pi': 'Pi'}
+# What the workers can run: the harnesses the skill is for, Pi and Antigravity CLI.
+HARNESSES = ('claude', 'codex', 'copilot', 'pi', 'agy')
+HARNESS_NAMES = {'claude': 'Claude Code', 'codex': 'Codex', 'copilot': 'Copilot', 'pi': 'Pi',
+                 'agy': 'Antigravity CLI'}
 # The skill that sizes a team by its claims: a run that has it replaces every worker that retires.
 ADAPTIVE = 'adaptive_n_agent'
 DEFAULT_PACK = paths.ROOT / 'agensh/skill/skill_pack.py'
@@ -341,7 +342,7 @@ def task_source(args) -> dict | None:
 def refuse_clash(harness: str, clash: tuple | None) -> None:
     if clash:
         raise Failure(f'{clash[0]} has an MCP server named {" and ".join(clash[1])}, as a server of the team\'s is: '
-                      f'{HARNESS_NAMES[harness]} would {"mix the two" if harness == "codex" else "use yours alone"} in '
+                      f'{HARNESS_NAMES[harness]} would {dict(codex="mix the two", agy="give the other one a new name").get(harness, "use yours alone")} in '
                       'every worker\'s session. Give yours another name there, or run the team with another harness (--harness).')
 
 
@@ -391,7 +392,7 @@ def cmd_start(args) -> int:
     harness = args.harness or detect_harness()
     if harness not in HARNESSES:
         raise Failure('which harness the workers run is not known: pass --harness claude, codex or copilot '
-                      '(the one you are), or pi')
+                      '(the one you are), pi or agy')
     module = harness_module()
     request = read_request(args)
     name = check_task_name(args.task or f'task-{time.strftime("%m%d-%H%M%S")}')

@@ -10,7 +10,7 @@ credentials in them, and runs the harness's setup on the result (worker_session.
 harness is the one named by AGENT_HARNESS, as it is installed on this system: it runs as this user, in the
 worker's checkout of the team's repository.
 
-    AGENT_NAME, AGENT_HARNESS           the worker's slot and its harness (claude, codex, copilot or pi)
+    AGENT_NAME, AGENT_HARNESS           the worker's slot and its harness (claude, codex, copilot, pi or agy)
     AGENT_SLOT_DIR, AGENT_WORKSPACE     the worker's own directory, and its checkout of the team's repository
     ACP_SOCKET_PATH                     the bridge's socket, which the worker's router connects to
     ACP_TRAJECTORY_DIR                  where the worker's generations are archived
@@ -139,7 +139,7 @@ def render_mcp(values):
         for name in ('NO_PROXY', 'no_proxy'):
             if os.environ.get(name):
                 server['env'].setdefault(name, os.environ[name])
-        if os.environ.get('AGENT_HARNESS_TOOLS') == 'all' or os.environ.get('AGENT_HARNESS') == 'codex':
+        if os.environ.get('AGENT_HARNESS_TOOLS') == 'all' or os.environ.get('AGENT_HARNESS') in ('codex', 'agy'):
             # Who makes a call, the worker or a sub-agent of its (acp_events.py keeps it beside the socket).
             server['env']['MCP_CALLERS_FILE'] = values['ACP_SOCKET_DIR'] + '/callers.json'
         if os.environ.get('DIRECT_MESSAGES'):

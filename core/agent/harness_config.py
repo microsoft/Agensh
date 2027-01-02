@@ -1,7 +1,7 @@
 """Resolve the settings of the harness a team's workers run, and where each harness keeps what a session needs.
 
 A worker runs the harness the skill was called from (Claude Code, Codex or Copilot) or the one that was named
-(Pi too), as it is installed and configured on this system: its login, its model and its own limits. A
+(Pi and Antigravity CLI too), as it is installed and configured on this system: its login, its model and its own limits. A
 setting given here (a model, a reasoning effort, a context or output budget) overrides the harness's own for
 the team's sessions; one left out is the harness's.
 """
@@ -21,20 +21,20 @@ import urllib.request
 from functools import lru_cache
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / 'config/harness.json'
-HARNESSES = ('claude', 'codex', 'copilot', 'pi')
+HARNESSES = ('claude', 'codex', 'copilot', 'pi', 'agy')
 # How a program of this directory starts another: without the user's PYTHONPATH, which may name packages of
 # another Python. The harness and the commands it runs keep it. Its files are UTF-8, whatever the user's locale is.
 OWN_PYTHON = (sys.executable, '-E', '-X', 'utf8')
-# The npm package of each harness, which a benchmark's team image installs.
+# The npm package of each harness that a benchmark's team image installs (agy is no npm package).
 PACKAGES = {'copilot': '@github/copilot', 'codex': '@openai/codex', 'claude': '@anthropic-ai/claude-code',
             'pi': '@earendil-works/pi-coding-agent'}
 # The command of each harness on this system; <HARNESS>_BIN names another.
-BINARIES = {'claude': 'claude', 'codex': 'codex', 'copilot': 'copilot', 'pi': 'pi'}
+BINARIES = {'claude': 'claude', 'codex': 'codex', 'copilot': 'copilot', 'pi': 'pi', 'agy': 'agy'}
 # Where a harness's latest release is looked up (the package's `latest` tag); HARNESS_REGISTRY names another.
 REGISTRY = 'https://registry.npmjs.org'
 # The releases this tree was last run with. A newer one may change what its adapter relies on (Claude Code's
-# stream-json events, Codex's app-server protocol, Copilot's options, Pi's RPC mode).
-VERIFIED_VERSIONS = {'copilot': '1.0.129', 'codex': '0.180.0', 'claude': '2.1.312', 'pi': '1.11.0'}
+# stream-json events, Codex's app-server protocol, Copilot's options, Pi's RPC mode, what agy takes with a session's `_meta`).
+VERIFIED_VERSIONS = {'copilot': '1.0.129', 'codex': '0.180.0', 'claude': '2.1.312', 'pi': '1.11.0', 'agy': '1.6.7'}
 # What a tool result may hold when no budget is configured: the board's tools return up to a whole board.
 MCP_OUTPUT_BYTES = 1048576
 VERSION = re.compile(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
@@ -58,6 +58,9 @@ SESSION_VARIABLES = (
     'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_PID', 'CLAUDE_EFFORT',
     'CODEX_THREAD_ID', 'CODEX_SESSION_ID',
     'COPILOT_CLI', 'COPILOT_AGENT_SESSION_ID',
+    'ANTIGRAVITY_AGENT', 'ANTIGRAVITY_AGENTAPI_EXE', 'ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_CONVERSATION_ID',
+    'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_LS_VERSION', 'ANTIGRAVITY_PROJECT_ID',
+    'ANTIGRAVITY_ROOT_CONVERSATION_ID', 'ANTIGRAVITY_SOURCE_METADATA', 'ANTIGRAVITY_TRAJECTORY_ID',
 )
 
 # What points Git at a repository other than the one a command is run in (a hook's environment has them): every
@@ -104,9 +107,11 @@ MCP_SERVERS = ('board', 'gitea', 'mattermost')
 def mcp_tool_prefix(kind, server):
     """What the harness puts before an MCP server's tool names, so the model calls `board_write` of the
     board server as `board-board_write` under Copilot and as `mcp__board__board_write` under Claude Code,
-    Codex and Pi."""
+    Codex and Pi, and as `mcp_board_board_write` under agy."""
     if kind not in HARNESSES:
-        raise ValueError('Harness must be claude, codex, copilot or pi')
+        raise ValueError('Harness must be claude, codex, copilot, pi or agy')
+    if kind == 'agy':
+        return f'mcp_{server}_'
     return f'{server}-' if kind == 'copilot' else f'mcp__{server}__'
 
 
@@ -135,10 +140,10 @@ def harness_binary(kind, environ=None):
 def mcp_clashes(kind, environ=None):
     """What of the user's own harness configuration would be mixed with the team's MCP servers: the file
     and the names of the servers in it that are named as the team's are, or None when nothing is. Codex
-    merges its configuration so, and in Pi the user's server takes the place of the team's: Claude Code is
+    merges its configuration so, and in Pi the user's server takes the place of the team's; agy gives the team's another name: Claude Code is
     given the team's servers alone, and Copilot's additional configuration takes the place of a server of
     the same name."""
-    if kind not in ('codex', 'pi'):
+    if kind not in ('codex', 'pi', 'agy'):
         return None
     spec = importlib.util.spec_from_file_location(f'agensh_{kind}_config', Path(__file__).resolve().parent / kind / 'config.py')
     module = importlib.util.module_from_spec(spec)
@@ -258,7 +263,7 @@ def load_config(overrides=None, environ=None):
     defaults.update({key: value for key, value in (overrides or {}).items() if value is not None})
     harness = defaults['harness']
     if harness not in HARNESSES:
-        raise ValueError('AGENT_HARNESS must be claude, codex, copilot or pi'
+        raise ValueError('AGENT_HARNESS must be claude, codex, copilot, pi or agy'
                          + ('' if harness else ' (none was named or detected)'))
     model = defaults['model']
     if model in (None, ''):
@@ -308,6 +313,9 @@ def load_config(overrides=None, environ=None):
     if harness == 'pi' and (prompt, output, fraction) != (None, None, None):
         raise ValueError("Pi has its context window, its output limit and its compaction from its own settings "
                          "(models.json, settings.json): prompt_tokens, output_tokens and compact_fraction are not for it")
+    if harness == 'agy' and (prompt, output, fraction) != (None, None, None):
+        raise ValueError('agy has its context window, its output limit and its compaction from the model: '
+                         'prompt_tokens, output_tokens and compact_fraction are not for it')
     return HarnessConfig(harness, model, effort, prompt, output, tool_bytes, fraction)
 
 
@@ -315,7 +323,7 @@ def instructions_file(harness, config_dir):
     """Where a worker's role is put for a harness that reads its instructions from a directory: Copilot reads
     only *.instructions.md from an extra directory (COPILOT_CUSTOM_INSTRUCTIONS_DIRS), and lists any AGENTS.md
     there as a file to read, so the directory holds only this file. The others are given the role when their
-    session starts (claude/acp.py, codex/acp.py, pi/acp.py) and need no file of their own."""
+    session starts (claude/acp.py, codex/acp.py, pi/acp.py, agy/acp.py) and need no file of their own."""
     if harness != 'copilot':
         return None
     return Path(config_dir) / 'instructions/.github/instructions/agensh-team.instructions.md'
@@ -364,6 +372,9 @@ def native_sessions(harness, session_ids, environ=None):
             found += sorted(root.glob(f'{identifier}*'))
         elif harness == 'pi':
             found += sorted(pi_sessions_dir(env).glob(f'*_{identifier}.jsonl'))
+        elif harness == 'agy':
+            # A database of the conversation, and its journal while a process has it open.
+            found += sorted((home / '.gemini/antigravity-cli/conversations').glob(f'{identifier}.db*'))
     return found
 
 
