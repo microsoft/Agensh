@@ -633,9 +633,9 @@ class Supervisor:
         last = self.progress_of(slot).last
         if last.get('event') == 'turn.end':
             return last.get('stop') == 'end_turn'
-        # Copilot keeps a turn open until the commands that the worker left running are done: once it has said nothing for as
+        # Copilot and agy keep a turn open until the commands that the worker left running are done: once it has said nothing for as
         # long as such a command is waited for (IDLE_TOLD_JOB), with no tool at work, its turn is over but for them.
-        return (self.spec['harness'] == 'copilot' and last.get('event') == 'tool.end' and self.quiet_seconds() > IDLE_TOLD_JOB
+        return (self.spec['harness'] in ('copilot', 'agy') and last.get('event') == 'tool.end' and self.quiet_seconds() > IDLE_TOLD_JOB
                 and bool(self.team.jobs(slot)))
 
     def team_is_idle(self, idle: float) -> bool:

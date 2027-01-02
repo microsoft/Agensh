@@ -48,7 +48,7 @@ revision, the image digests, the harness release and the run's `config.json`.
 
 ## 1. Architecture & Repository Layout
 
-A team is a set of workers, each a session of one harness (Claude Code, Codex, Copilot or Pi), that share a
+A team is a set of workers, each a session of one harness (Claude Code, Codex, Copilot, Pi or Antigravity CLI), that share a
 workspace (a Gitea repository), a message interface (Mattermost) and a shared context (the board). There
 is no orchestrator among them: each worker claims work, does it, merges it and picks the next thing. What
 runs around them is:
@@ -190,7 +190,17 @@ The command is `~/.agensh/bin/agensh`. Where `~/.local/bin` exists, `install.sh`
 helps. In a terminal, `agensh start` needs `--harness claude`, `codex`, `copilot` or `pi`: called from a session
 of one of the first three, it takes that one. Pi is a harness for the workers alone: the skill is not
 installed into it. Name it with `--harness pi`, also from a session of another harness; the workers are the
-`pi` on your `PATH`, with your login, model and settings.
+`pi` on your `PATH`, with your login, model and settings. Antigravity CLI is one for the workers alone as well
+(`--harness agy`; 1.6.7 was tried): the workers are your `agy`, signed in as you use it, and `--model` takes the names
+that `agy models` lists (`gemini-4-neon-high`, or `gemini-4-neon` with `--effort high`). It has these limits:
+
+- A message from you (`agensh tell`) ends the commands and the sub-agents that the worker has in the background, with
+  the turn.
+- agy does not say what a worker's sub-agents do, so the agents' bar and the records show nothing of it, and their
+  tokens are not counted.
+- It cannot leave its web tools out: `--no-web` is refused.
+- Your rules (`~/.gemini/GEMINI.md`) and your hooks hold for the workers too. A `Stop` hook that notifies you runs
+  at the end of every worker's every turn: have it look for a variable that you give the team with `--env`.
 
 ```bash
 agensh start --task <name> --request-file <file> [--continue] [--workers <n>] [--hours <h>] ...
@@ -291,7 +301,7 @@ Claude Code and Codex need none of this, nor do models that you have by a login.
 that: the turn a worker is in is ended, also when it waits for a command, and its next one begins with your
 message, in the same session, so it still knows what it knew; a worker that is between turns begins one. A
 command the turn was waiting for ends with it under Claude Code and Copilot and goes on under Codex, which
-tells the worker so (under Pi it ends too); commands and sub-agents in the background go on. The
+tells the worker so (under Pi and agy it ends too); commands and sub-agents in the background go on (not under agy). The
 message is posted in the team's channel as the administrator's, and is added to the request under a heading
 that says it came later, so that a worker that begins after it (in the place of a retired one, say) has it
 in its kickoff (not with `--once`: the message is then for the workers that are there now). The command returns once every worker has the message, or after `--timeout` seconds (90 by
@@ -1240,7 +1250,7 @@ This project is licensed under the [MIT License](../LICENSE).
 Python and shell sources use underscores between words. Service directories (`board-service`,
 `mini-router`, `secret-service`) are hyphenated, as are conventional tool-required names such as
 `package-lock.json`. Harness-specific worker code lives in `core/agent/claude`, `core/agent/codex`,
-`core/agent/copilot` and `core/agent/pi`; shared runtime code lives in `core/agent`.
+`core/agent/copilot`, `core/agent/pi` and `core/agent/agy`; shared runtime code lives in `core/agent`.
 
 Before sending a change, run the checks CI runs, and an installation into a home of its own:
 

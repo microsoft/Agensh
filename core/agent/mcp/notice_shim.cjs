@@ -300,6 +300,9 @@ async function byWorker(meta) {
     if (!CALLERS_FILE) return true;
     // Codex says whose the call is: a sub-agent is a thread of its own in the worker's session.
     if (meta?.threadId && meta.sessionId) return meta.threadId === meta.sessionId;
+    // So does agy: a sub-agent is a conversation of its own, under the worker's.
+    const conversation = meta?.["antigravity.google/conversation_id"];
+    if (conversation) return conversation === meta["antigravity.google/root_conversation_id"];
     const callId = CALL_NAMES.map((name) => meta?.[name]).find((id) => typeof id === "string");
     for (let looks = 10; ; looks--) {
         let callers = null;
